@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Нужна ли модели речи эта служба — ExecCondition= у служб речи:
+#   stt-engine whisper — devuz-svc-stt (whisper.cpp): format: ggml или нет строки;
+#   stt-engine gigaam  — devuz-svc-stt-gigaam (GigaAM в ONNX): format: onnx-gigaam.
+# Модель — из /etc/devuz/stt-model, формат — строка её MANIFEST. Подпись к
+# этому моменту уже проверена: служба стартует только после своей проверки
+# (devuz-stt-verify / devuz-stt-gigaam-verify), а та смотрит формат только
+# после подписи. Совпало — 0; нет — 1: systemd пропускает службу без ошибки
+# (условие не выполнено), сторож её не трогает. Без аргумента — печатает
+# движок модели (для box.json).
+cfg=${DEVUZ_MODELS_STT_CFG:-/etc/devuz/stt-model}
+root=${DEVUZ_MODELS_ROOT:-/var/lib/devuz/models}
+name=$(cat "$cfg" 2>/dev/null)
+case "$name" in ''|.*|*/*) have="" ;; *)
+    case "$(sed -n 's/^format:[[:space:]]*//p' "$root/$name/MANIFEST" 2>/dev/null | head -n1)" in
+        ''|ggml) have=whisper ;;
+        onnx-gigaam) have=gigaam ;;
+        *) have="" ;;
+    esac
+    [ -f "$root/$name/MANIFEST" ] || have="" ;;
+esac
+if [ -z "${1:-}" ]; then echo "${have:-none}"; exit 0; fi
+[ "$have" = "$1" ] && exit 0
+echo "DEVUZ-STT модель речи «${name:-нет}» — для движка «${have:-?}», эта служба — «$1»: пропускаю"
+exit 1

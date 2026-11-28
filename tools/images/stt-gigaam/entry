@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Распознавание речи GigaAM: сервер слушает только сокет /run/stt/stt.sock
+# (0600, root) для «Ядра» — сети у контейнера нет (Network=none), ключа у
+# сервера нет. STT_MODEL — каталог проверенной модели (пишет models-verify).
+set -eu
+: "${STT_MODEL:?нет STT_MODEL — модель не проверена}"
+exec python3 -I /usr/local/lib/devuz-stt/server.py

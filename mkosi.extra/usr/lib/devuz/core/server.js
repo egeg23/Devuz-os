@@ -12,6 +12,11 @@
 //                               — речь в текст: тело — сам файл (OGG/Opus, WAV,
 //                                 MP3, FLAC) до 50 МБ; ответ { text, language,
 //                                 duration, segments: [{ start, end, text }] }.
+//                                 Движок за сокетом — whisper.cpp или GigaAM
+//                                 (по формату модели, models-verify): у обоих
+//                                 тот же HTTP (/inference, verbose_json), «Ядру»
+//                                 разница не видна; GigaAM при auto язык не
+//                                 называет — language: null.
 // Токен приложения — Authorization: Bearer <токен>. На коробке хранится
 // только sha256 токена: /etc/devuz/core/apps.d/<приложение>.json
 //   {"token_sha256": "...", "tasks": ["chat"], "priority": "staff"}
@@ -352,7 +357,8 @@ async function chat(req, res, app, fmt) {
   }
 }
 
-// Речь в текст. Тело — файл как есть; бэкенду (whisper-server) — multipart.
+// Речь в текст. Тело — файл как есть; бэкенду (whisper-server или сервер
+// GigaAM с тем же HTTP — tools/images/stt-gigaam) — multipart.
 // Очередь та же, что у чата, но у речи свой бэкенд: длинная запись не держит
 // чат, а приоритет приложения работает так же.
 async function transcribe(req, res, app, url) {

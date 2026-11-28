@@ -1,0 +1,117 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Тест речи на GigaAM (только тестовый образ, режим
+# devuz.test=stt-gigaam,http://10.0.2.2:<порт>/). Модель (~1,6 ГБ) в /usr не
+# влезает: сборка кладёт её с подписанным манифестом на HTTP раннера, тест
+# скачивает её в /var/lib/devuz/models — так её привезёт и обновление.
+#  1. модель скачана, подпись и хеши верны, служба GigaAM поднялась;
+#  2. движок — по формату модели: служба whisper.cpp при модели GigaAM
+#     пропускается, и её остановка не трогает работающую GigaAM;
+#  3. у сервера речи нет сети и порта — только сокет 0600 для «Ядра»;
+#  4. через «Ядро» (задача stt) те же фразы, что у whisper: русская
+#     (голосовое OGG/Opus) при language=auto и узбекская (WAV) при
+#     language=uz → текст; замер времени;
+#  5. box.json для «Офиса» видит службу речи GigaAM.
+# Потом — обычная самопроверка.
+set -u
+export LC_ALL=C.UTF-8
+say() { echo "DEVUZ-STT-GIGAAM-TEST $*"; }
+fail=0
+url=${1%/}
+case "$url" in http://10.0.2.2:*) ;; *) say "ERROR адрес модели «$url» — только http://10.0.2.2:<порт>/"; say FAIL; exit 1 ;; esac
+name=gigaam-v2
+models=/var/lib/devuz/models
+d=$models/$name
+speech=/usr/share/devuz/test-models/speech
+api=http://127.0.0.1:8090/v1
+g=devuz-svc-stt-gigaam.service
+w=devuz-svc-stt.service
+
+# 1. Скачать и поднять.
+rm -rf "${d:?}"; mkdir -p "$d"
+t0=$(date +%s)
+ok=1
+curl -fsS -m 60 -o "$d/MANIFEST" "$url/MANIFEST" && curl -fsS -m 60 -o "$d/MANIFEST.sig" "$url/MANIFEST.sig" || ok=0
+if [ "$ok" = 1 ]; then
+    while read -r k _ _ f _; do
+        [ "$k" = sha256 ] || continue
+        curl -fsS -m 900 -o "$d/$f" "$url/$f" || { ok=0; break; }
+    done <"$d/MANIFEST"
+fi
+if [ "$ok" = 1 ]; then
+    say "DOWNLOAD ok: $(du -sm "$d" | cut -f1) МБ за $(( $(date +%s) - t0 )) с"
+else
+    say "ERROR модель не скачалась с $url"; fail=1
+fi
+echo "$name" >/etc/devuz/stt-model
+systemctl reset-failed devuz-stt-verify.service devuz-stt-gigaam-verify.service "$g" "$w" 2>/dev/null
+t0=$(date +%s)
+if systemctl start "$g"; then
+    mem=$(systemctl show -P MemoryCurrent "$g" 2>/dev/null)
+    if [[ "$mem" =~ ^[0-9]+$ ]]; then mem="$(( mem >> 20 )) МБ"; else mem="?"; fi
+    say "STT_UP ok: подпись и хеши верны, GigaAM поднялся за $(( $(date +%s) - t0 )) с (проверка и загрузка), память службы $mem"
+else
+    say "ERROR служба GigaAM не поднялась:"; journalctl -b -u devuz-stt-gigaam-verify -u "$g" --no-pager -n 60; fail=1
+fi
+
+# 2. Движок по формату: whisper пропускается и, остановленный, GigaAM не роняет.
+systemctl start "$w" 2>/dev/null
+ws=$(systemctl is-active "$w"); systemctl stop "$w" 2>/dev/null; sleep 2
+gs=$(systemctl is-active "$g")
+skip=$(journalctl -b -u "$w" --no-pager -o cat | grep -F 'DEVUZ-STT' | tail -n1)
+if [ "$ws" != active ] && [ "$gs" = active ] && [ -n "$skip" ]; then
+    say "ENGINE_PICK ok: whisper.cpp пропущен («${skip#DEVUZ-STT }»), его остановка GigaAM не тронула"
+else
+    say "ERROR выбор движка: whisper $ws, GigaAM $gs, журнал whisper «$skip»"; fail=1
+fi
+
+# 3. Только сокет.
+net=$(podman inspect devuz-stt-gigaam --format '{{.HostConfig.NetworkMode}}' 2>&1)
+if [ "$net" = none ] && [ "$(stat -c '%a %U' /run/devuz/stt/stt.sock 2>/dev/null)" = "600 root" ]; then
+    say "SOCKET_ONLY ok: сети у контейнера нет, сокет 0600 root"
+else
+    say "ERROR сервер речи виден не только через сокет: сеть «$net», сокет $(stat -c '%a %U' /run/devuz/stt/stt.sock 2>&1)"; fail=1
+fi
+
+# 4. Речь → текст через «Ядро».
+tok=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+mkdir -p /etc/devuz/core/apps.d
+printf '{"token_sha256":"%s","tasks":["stt"],"priority":"staff"}\n' "$(printf %s "$tok" | sha256sum | cut -d' ' -f1)" >/etc/devuz/core/apps.d/test-stt.json
+systemctl reload devuz-svc-core.service; sleep 1
+hear() { # ключ файл язык слова-для-проверки
+    local key=$1 file=$2 lang=$3 words=$4 t0 c ms text dur
+    t0=$(date +%s%N)
+    c=$(curl -s -m 600 -o /tmp/stt.out -w '%{http_code}' -H "authorization: Bearer $tok" \
+        --data-binary "@$file" "$api/audio/transcriptions?model=stt&language=$lang")
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    text=$(sed -n 's/^{"text":"\([^"]*\)".*/\1/p' /tmp/stt.out | head -c 200)
+    dur=$(sed -n 's/.*"duration":\([0-9.]*\).*/\1/p' /tmp/stt.out)
+    if [ "$c" = 200 ] && printf '%s' "$text" | grep -qiE "$words"; then
+        say "$key ok: ${ms} мс на ${dur:-?} с записи, текст: «$text»"
+    else
+        say "ERROR $key: $c, текст «$text», ответ $(head -c 300 /tmp/stt.out)"; fail=1
+    fi
+}
+# Русская — без подсказки языка (auto): GigaAM понимает оба языка одной моделью.
+hear RU_TEXT "$speech/ru.ogg" auto 'завтра|совещани|проект'
+if grep -q '"language":null' /tmp/stt.out; then say "AUTO_LANG ok: при auto язык не выдуман (null)"
+else say "ERROR при auto язык: $(head -c 200 /tmp/stt.out)"; fail=1; fi
+# Узбекский голос espeak-ng грубый: без подсказки GigaAM слышит в нём шум,
+# с language=uz — фразу целиком (сверено с torch в задаче gigaam-model).
+hear UZ_TEXT "$speech/uz.wav" uz 'assalom|alaykum|ertaga|soat'
+rm -f /etc/devuz/core/apps.d/test-stt.json; systemctl reload devuz-svc-core.service
+
+# 5. box.json для «Офиса».
+systemctl start devuz-status.service 2>/dev/null
+if grep -q '"stt":"active"' /run/devuz/status/box.json 2>/dev/null; then
+    say "STATUS ok: box.json — служба речи работает (движок GigaAM)"
+else
+    say "ERROR box.json: $(grep -o '"services":{[^}]*}' /run/devuz/status/box.json 2>&1)"; fail=1
+fi
+
+# Убрать за собой.
+systemctl stop "$g" 2>/dev/null
+rm -f /etc/devuz/stt-model; rm -rf "${d:?}"
+systemctl reset-failed devuz-stt-verify.service devuz-stt-gigaam-verify.service "$g" "$w" 'devuz-alert@*' 2>/dev/null
+if [ "$fail" -eq 0 ]; then say OK; else say FAIL; fi
+systemctl start --no-block devuz-selftest.service

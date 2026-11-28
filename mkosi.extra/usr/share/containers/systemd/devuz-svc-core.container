@@ -21,8 +21,9 @@ Volume=/run/devuz/core:/run/devuz/core
 Volume=/run/devuz/box:/run/devuz/box:ro
 # Ключ сервера модели (пишет devuz-llm-verify, читает только root).
 Volume=/run/devuz/llm-key:/run/devuz/llm-key:ro
-# Сокет распознавания речи (devuz-svc-stt; у whisper-server нет ключа — мимо
-# «Ядра» к нему не пройти: сокет 0600, root).
+# Сокет распознавания речи (devuz-svc-stt — whisper.cpp или devuz-svc-stt-gigaam
+# — GigaAM, по формату модели; ключа у серверов речи нет — мимо «Ядра» к ним
+# не пройти: сокет 0600, root).
 Volume=/run/devuz/stt:/run/devuz/stt:ro
 Exec=node /app/server.js
 HealthCmd=node /app/health.js

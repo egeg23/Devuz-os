@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Проверка модели распознавания речи перед сервером речи (devuz-svc-stt):
 # подпись манифеста и хеши файлов — как у модели чата (devuz-llm-verify).
+# Это проверка службы whisper.cpp: модель GigaAM (format: onnx-gigaam) она
+# пропускает после проверки подписи — её целиком проверяет
+# devuz-stt-gigaam-verify перед devuz-svc-stt-gigaam. Проверки две, а не одна
+# на обе службы: остановка пропущенной службы через PartOf= останавливала бы
+# общую проверку, а с ней (Requires=) — работающую службу другого движка.
 [Unit]
 Description=DevUz: проверка модели речи (подпись и хеши)
 DefaultDependencies=no
@@ -14,7 +19,7 @@ OnFailure=devuz-alert@%n.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/lib/devuz/models-verify --stt
+ExecStart=/usr/lib/devuz/models-verify --stt --engine whisper
 Slice=devuz-ai.slice
 Nice=19
 IOSchedulingClass=idle

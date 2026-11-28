@@ -6,6 +6,8 @@
 # Какая модель — /etc/devuz/stt-model (имя каталога в /var/lib/devuz/models);
 # грузится, только если подпись манифеста и хеши верны (devuz-stt-verify).
 # Речь — в фоновом ломте devuz-ai.slice и ниже чата по процессору (Nice).
+# Движок — по формату модели (models-verify): у модели GigaAM (onnx-gigaam)
+# эта служба пропускается, вместо неё — devuz-svc-stt-gigaam на том же сокете.
 [Unit]
 Description=DevUz: распознавание речи (whisper.cpp)
 DefaultDependencies=no
@@ -35,6 +37,7 @@ HealthOnFailure=kill
 Notify=healthy
 
 [Service]
+ExecCondition=/usr/lib/devuz/stt-engine whisper
 ExecStartPre=/usr/bin/mkdir -p /run/devuz/stt
 ExecStartPre=/usr/bin/chmod 700 /run/devuz/stt
 Slice=devuz-ai.slice
