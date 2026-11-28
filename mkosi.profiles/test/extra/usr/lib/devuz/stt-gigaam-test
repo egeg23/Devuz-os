@@ -117,7 +117,14 @@ else
     say "ERROR на Лайт вторая модель: $(systemctl is-active "$u")"; fail=1
 fi
 echo pro >/etc/devuz/box-class
-systemctl restart devuz-box-class.service; systemctl reload devuz-svc-core.service
+systemctl restart devuz-box-class.service
+# Таблица задач тестового образа (/etc) главнее таблиц классов — на время
+# шага берём речь как в tasks.pro.json: основная + поле uz.
+cp /etc/devuz/core/tasks.json /tmp/tasks.json.orig
+printf '%s\n' '{"backends":{"stt":{"url":"http://stt","socket":"/run/devuz/stt/stt.sock","timeout_s":600,"max_wait_s":600},' \
+    '"stt-uz":{"url":"http://stt-uz","socket":"/run/devuz/stt-uz/stt.sock","timeout_s":600,"max_wait_s":600}},' \
+    '"tasks":{"stt":{"backend":"stt","model":"stt","uz":{"backend":"stt-uz","model":"stt-uz"}}}}' >/etc/devuz/core/tasks.json
+systemctl reload devuz-svc-core.service; sleep 1
 systemctl reset-failed devuz-stt-uz-verify.service "$u" 2>/dev/null
 t0=$(date +%s)
 if systemctl start "$u" && [ "$(stat -c '%a %U' /run/devuz/stt-uz/stt.sock 2>/dev/null)" = "600 root" ] &&
@@ -140,9 +147,13 @@ if grep -q 'Проектус' /tmp/stt.out; then say "WORDS ok: свои сло�
 else say "ERROR свои слова не применились: $(head -c 300 /tmp/stt.out)"; fail=1; fi
 rm -f /var/lib/devuz/stt-words/words.txt
 systemctl stop "$u"
+# whisper-server на остановку отвечает не кодом 0 — служба «упала», сторож
+# назначил бы повтор; тест останавливал её сам.
+systemctl reset-failed "$u" 'devuz-alert@*' 2>/dev/null; systemctl stop 'devuz-retry-devuz-svc-stt-uz-*.timer' 2>/dev/null
 hear UZ_FALLBACK "$speech/uz.wav" uz 'assalom|alaykum|ertaga|soat'
 if [ "$(field model)" = stt ]; then say "UZ_DOWN ok: вторая модель остановлена — отвечает GigaAM"
 else say "ERROR без второй модели: $(head -c 300 /tmp/stt.out)"; fail=1; fi
+mv /tmp/tasks.json.orig /etc/devuz/core/tasks.json
 rm -f /etc/devuz/box-class /etc/devuz/stt-model-uz; rm -rf "${models:?}/whisper-small-q5"
 systemctl restart devuz-box-class.service
 rm -f /etc/devuz/core/apps.d/test-stt.json; systemctl reload devuz-svc-core.service
