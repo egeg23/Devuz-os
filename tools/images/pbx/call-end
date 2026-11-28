@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Итог звонка — после отбоя (обработчик отбоя в наборе, devuz-end): пишет
+# /var/spool/asterisk/devuz/<id>.json, рядом с записями. Дальше его забирает
+# разбор записей (devuz-calls). Аргументы — ключ=значение; набор уже
+# оставил в них только цифры, «+» и латинские буквы, здесь — ещё раз.
+spool=${DEVUZ_SPOOL:-/var/spool/devuz-pbx}
+id="" dir="" from="" to="" ext="" start=0 end=0 talk=0 status=""
+for a in "$@"; do
+    v=$(printf '%s' "${a#*=}" | tr -cd 'A-Za-z0-9+-' | head -c 40)
+    case "$a" in
+        id=*) id=$v ;; dir=*) dir=$v ;; from=*) from=$v ;; to=*) to=$v ;; ext=*) ext=$v ;;
+        start=*) start=$v ;; end=*) end=$v ;; talk=*) talk=$v ;; status=*) status=$v ;;
+    esac
+done
+case "$id" in [0-9]*-[0-9]*-[0-9]*) ;; *) echo "DEVUZ-PBX call-end: нет id" >&2; exit 1 ;; esac
+case "$dir" in in|out|internal) ;; *) dir=internal ;; esac
+case "$start$end$talk" in *[!0-9]*|"") start=0 end=0 talk=0 ;; esac
+umask 077
+printf '{"id":"%s","direction":"%s","from":"%s","to":"%s","ext":"%s","start":%s,"end":%s,"talk_s":%s,"status":"%s"}\n' \
+    "$id" "$dir" "$from" "$to" "$ext" "${start:-0}" "${end:-0}" "${talk:-0}" "$status" >"$spool/$id.json.new"
+mv "$spool/$id.json.new" "$spool/$id.json"

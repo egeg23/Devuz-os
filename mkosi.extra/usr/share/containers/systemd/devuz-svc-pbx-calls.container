@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Разбор записей звонков (тот же образ, что у АТС; сценарий devuz-calls):
+# переносит записи из /var/lib/devuz/pbx/spool в /var/lib/devuz/calls/<день>/,
+# пишет события для «Офиса» и отдаёт оба голоса звонка на расшифровку в
+# «Ядро» (задача stt, токен pbx, приоритет night — живые задачи раньше).
+# Сети нет: «Ядро» — по сокету. Фон: devuz-ai.slice, Nice 19, IO idle.
+# Записи читает только «Офис» (папка 0700, в его контейнер — только чтение).
+[Unit]
+Description=DevUz: разбор записей звонков (расшифровка)
+Wants=devuz-images.service
+After=devuz-images.service devuz-box-class.service devuz-svc-core.service devuz-svc-pbx.service
+ConditionPathExists=|/etc/devuz/pbx/trunk.conf
+ConditionPathExists=|/etc/devuz/pbx/phones.conf
+
+[Container]
+ContainerName=devuz-pbx-calls
+Image=ghcr.io/egeg23/devuz-pbx:22.10.1
+Pull=never
+Network=none
+Exec=calls
+Volume=/var/lib/devuz/pbx/spool:/var/spool/devuz-pbx
+Volume=/var/lib/devuz/calls:/var/lib/devuz/calls
+Volume=/run/devuz/core:/run/devuz/core:ro
+Volume=/etc/devuz/pbx-calls:/etc/devuz/pbx-calls:ro
+Volume=/run/devuz/pbx-calls:/run/devuz/pbx-calls:ro
+Volume=/etc/localtime:/etc/localtime:ro
+Environment=CALLS_ENV=/run/devuz/pbx-calls/calls.env
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+
+[Service]
+ExecCondition=/usr/lib/devuz/pbx-allowed
+ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/pbx/spool /var/lib/devuz/calls /etc/devuz/pbx-calls /run/devuz/pbx-calls /run/devuz/core
+ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/pbx /var/lib/devuz/pbx/spool /var/lib/devuz/calls /etc/devuz/pbx-calls
+Slice=devuz-ai.slice
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,7 @@
 # «Состояние коробки» для «Офиса»: раз в минуту пишет /run/devuz/status/box.json
 # (только чтение для «Офиса»). Ни секретов, ни данных клиентов — только
 # числа и состояния: версия, память, диск, модель, службы, копии, выход
-# наружу, канал поддержки, питание (ИБП).
+# наружу, канал поддержки, питание (ИБП), АТС.
 set -u
 out=/run/devuz/status
 mkdir -p "$out"; chmod 755 "$out"
@@ -51,9 +51,34 @@ if ups=$(upsc ups@127.0.0.1 2>/dev/null) && [ -n "$ups" ]; then
     power=$(printf '{"state":"%s","charge":%d,"runtime_s":%d,"model":"%s"}' "$pstate" "${charge:-0}" "${runtime:-0}" "$(esc "$pmodel")")
 fi
 
-printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s}\n' \
+# АТС (Про и старше): работает ли, зарегистрирован ли транк у оператора,
+# звонков за сутки, место под записи. Нет настроек — {"state":"off"}.
+pbx='{"state":"off"}'
+pe=/etc/devuz/pbx
+if [ -e $pe/trunk.conf ] || [ -e $pe/phones.conf ]; then
+    pst=$(systemctl is-active devuz-svc-pbx.service 2>/dev/null); pst=${pst:-inactive}
+    cst=$(systemctl is-active devuz-svc-pbx-calls.service 2>/dev/null); cst=${cst:-inactive}
+    trunk=none
+    if [ -e $pe/trunk.conf ]; then
+        if grep -qx 'TRUNK_REGISTER=no' $pe/trunk.conf; then trunk=by-ip
+        elif [ "$pst" = active ] && podman exec devuz-pbx asterisk -rx 'pjsip show registrations' 2>/dev/null | grep -q ' Registered'; then trunk=registered
+        else trunk=unregistered; fi
+    fi
+    cd_=/var/lib/devuz/calls
+    calls24=$(find $cd_ -mindepth 3 -maxdepth 3 -name call.json -mmin -1440 2>/dev/null | wc -l)
+    # Объём записей считаем не чаще раза в 10 минут: за месяц там тысячи файлов.
+    cache=$out/pbx-du
+    if [ -z "$(find "$cache" -mmin -10 2>/dev/null)" ]; then du -sm $cd_ 2>/dev/null | cut -f1 >"$cache.new" && mv "$cache.new" "$cache"; fi
+    rec_mb=$(cat "$cache" 2>/dev/null); free_mb=$(df -B1M --output=avail /var | tail -n1 | tr -d ' ')
+    days=$(sed -n 's/^RETENTION_DAYS=\([0-9]\{1,3\}\)$/\1/p' /run/devuz/pbx-calls/calls.env 2>/dev/null)
+    perr=$(head -c 300 /run/devuz/pbx/error 2>/dev/null)
+    pbx=$(printf '{"state":"%s","calls_service":"%s","trunk":"%s","calls_24h":%d,"records_mb":%d,"free_mb":%d,"retention_days":%d,"error":"%s"}' \
+        "$pst" "$cst" "$trunk" "${calls24:-0}" "${rec_mb:-0}" "${free_mb:-0}" "${days:-30}" "$(esc "$perr")")
+fi
+
+printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s,"pbx":%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "${IMAGE_VERSION:-unknown}")" "$up" "$(esc "$class")" "$(head -c 12 /etc/machine-id)" \
     "$threads" "$load" "$mem_total" "$((mem_total - mem_avail))" "$disk_total" "$disk_used" "$(esc "$model")" "${model_mb:-0}" \
-    "$svc" "$backup" "$(esc "$tunnel")" "$(esc "$url")" "$(esc "$support")" "$power" >"$out/box.json.new"
+    "$svc" "$backup" "$(esc "$tunnel")" "$(esc "$url")" "$(esc "$support")" "$power" "$pbx" >"$out/box.json.new"
 chmod 644 "$out/box.json.new"
 mv "$out/box.json.new" "$out/box.json"

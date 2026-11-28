@@ -15,6 +15,7 @@
 #   ups                              — ИБП: без ИБП ничего не падает; подставной ИБП — сеть, батарея, выключение;
 #   stt                              — речь: модель с подписью, только сокет, русская и узбекская фраза → текст;
 #   stt-gigaam,<адрес модели>        — речь на GigaAM: модель с HTTP раннера, выбор движка, фразы → текст;
+#   pbx                              — АТС: Лайт пропускает, права, файрвол, звонки, записи, расшифровка, уборка;
 #   emergency                        — ручная проверка теста: уйти в аварийный режим.
 set -u
 cred="$(cat "${CREDENTIALS_DIRECTORY:-/run/credentials/devuz-test.service}/devuz.test" 2>/dev/null || true)"
@@ -35,6 +36,7 @@ case "$mode" in
     ups)      exec /usr/lib/devuz/ups-test ;;
     stt)      exec /usr/lib/devuz/stt-test ;;
     stt-gigaam) exec /usr/lib/devuz/stt-gigaam-test "$arg1" ;;
+    pbx)      exec /usr/lib/devuz/pbx-test ;;
     emergency) systemctl --no-block isolate emergency.target ;;
     *)        echo "DEVUZ-TEST ERROR неизвестный режим «$mode»"; exit 1 ;;
 esac

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Записи звонков хранятся месяц (или сколько задал «Офис», RETENTION_DAYS):
+# уборка раз в сутки ночью, пропущенная — при включении коробки.
+[Unit]
+Description=DevUz: уборка записей звонков раз в сутки
+
+[Timer]
+OnCalendar=*-*-* 04:20
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

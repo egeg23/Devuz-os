@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Можно ли на этой коробке АТС — ExecCondition= служб devuz-svc-pbx и
+# devuz-svc-pbx-calls. Решение владельца: телефония — только на Про и
+# старше (запись и расшифровка звонков рядом с моделями речи). На Лайт
+# (и если класс не определён) службы пропускаются без ошибки.
+box=${DEVUZ_BOX_JSON:-/run/devuz/box/box.json}
+class=$(sed -n 's/.*"class":"\([a-z-]*\)".*/\1/p' "$box" 2>/dev/null)
+case "$class" in
+    pro|premium|jarvis|jarvis-max) exit 0 ;;
+esac
+echo "DEVUZ-PBX телефония — только на Про и старше, а класс коробки «${class:-?}»: пропускаю"
+exit 1

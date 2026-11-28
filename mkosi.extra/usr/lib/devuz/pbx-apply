@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Применить настройки АТС, которые записал «Офис» (devuz-pbx-apply.path):
+#  - настройки с ошибкой — работающая АТС остаётся на прежних, ошибка — в
+#    /run/devuz/pbx/error (её видит «Офис» в box.json, поле pbx.error);
+#  - АТС работает — перечитать без обрыва звонков (reload);
+#  - не работает — запустить (на Лайт службы пропускаются сами);
+#  - ни транка, ни телефонов — остановить АТС (разбор записей доделывает
+#    очередь и тоже останавливается).
+# Разбор записей перезапускается: язык расшифровки мог поменяться.
+set -u
+etc=/etc/devuz/pbx
+pbx=devuz-svc-pbx.service calls=devuz-svc-pbx-calls.service
+if [ ! -e "$etc/trunk.conf" ] && [ ! -e "$etc/phones.conf" ]; then
+    systemctl stop "$pbx" "$calls"
+    rm -f /run/devuz/pbx/error
+    echo "DEVUZ-PBX настроек нет — АТС остановлена"; exit 0
+fi
+# Ошибка в файлах — не сбой коробки: причина уже в /run/devuz/pbx/error.
+/usr/lib/devuz/pbx-setup --check || exit 0
+if systemctl -q is-active "$pbx"; then
+    systemctl reload "$pbx" && echo "DEVUZ-PBX новые настройки применены без перезапуска"
+else
+    systemctl reset-failed "$pbx" "$calls" 2>/dev/null
+    systemctl start "$pbx" && echo "DEVUZ-PBX АТС запущена"
+fi
+systemctl reset-failed "$calls" 2>/dev/null
+systemctl try-restart "$calls"; systemctl start "$calls"
+exit 0

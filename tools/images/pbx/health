@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Проверка здоровья АТС (HealthCmd= quadlet): Asterisk отвечает на своём
+# управляющем сокете. Отдельным файлом: кавычки в HealthCmd= не доживают до
+# оболочки (Podman 5.4, грабли недели 4).
+asterisk -rx "core show uptime" 2>/dev/null | grep -q "System uptime"

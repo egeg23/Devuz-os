@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Новые настройки АТС от «Офиса»: записав файлы в /etc/devuz/pbx (атомарно),
+# «Офис» обновляет /etc/devuz/pbx/apply — коробка применяет их
+# (devuz-pbx-apply.service). Договор v5 в docs/plans/week-06.md.
+[Unit]
+Description=DevUz: ждать новых настроек АТС от «Офиса»
+
+[Path]
+PathChanged=/etc/devuz/pbx/apply
+Unit=devuz-pbx-apply.service
+
+[Install]
+WantedBy=paths.target
