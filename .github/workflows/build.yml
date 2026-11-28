@@ -359,7 +359,9 @@ jobs:
           tree="$WORK/images-tree/usr/share/devuz/images"
           iid=$(sed -n 's/^devuz-stt-gigaam\.tar [^ ]* [^ ]* \([0-9a-f]*\)$/\1/p' "$tree/images.list")
           sudo podman load -q -i "$tree/devuz-stt-gigaam.tar"
-          run="$WORK/gigaam-run"; mkdir -p "$run"
+          # Папка сокета — root и 0700, как на коробке (ExecStartPre службы): без
+          # прав (cap-drop all) root в контейнере не пишет в чужую папку.
+          run="$WORK/gigaam-run"; sudo mkdir -p "$run"; sudo chmod 700 "$run"
           sudo podman run -d --name gigaam-check --security-opt apparmor=unconfined --network none --read-only \
             --cap-drop all --security-opt no-new-privileges -v /mnt/devuz-gigaam:/models:ro -v "$run:/run/stt" \
             -e STT_MODEL=/models/gigaam-v2 "$iid"
