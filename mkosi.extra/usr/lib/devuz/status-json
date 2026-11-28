@@ -23,7 +23,10 @@ model_mb=0
 
 svc=""
 for u in caddy core llm stt office postgres cloudflared tailscale; do
-    st=$(systemctl is-active "devuz-svc-$u.service" 2>/dev/null); st=${st:-inactive}
+    unit=devuz-svc-$u.service
+    # Речь — служба того движка, что нужен модели (whisper | gigaam, по format:).
+    [ "$u" = stt ] && [ "$(/usr/lib/devuz/stt-engine)" = gigaam ] && unit=devuz-svc-stt-gigaam.service
+    st=$(systemctl is-active "$unit" 2>/dev/null); st=${st:-inactive}
     svc="$svc${svc:+,}\"$u\":\"$st\""
 done
 backup='{}'

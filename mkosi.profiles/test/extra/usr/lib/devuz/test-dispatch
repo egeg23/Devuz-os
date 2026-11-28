@@ -14,6 +14,7 @@
 #   backup,<адрес S3>,<ключ>:<секрет> — копии данных: диск и облако, шифрование, восстановление;
 #   ups                              — ИБП: без ИБП ничего не падает; подставной ИБП — сеть, батарея, выключение;
 #   stt                              — речь: модель с подписью, только сокет, русская и узбекская фраза → текст;
+#   stt-gigaam,<адрес модели>        — речь на GigaAM: модель с HTTP раннера, выбор движка, фразы → текст;
 #   emergency                        — ручная проверка теста: уйти в аварийный режим.
 set -u
 cred="$(cat "${CREDENTIALS_DIRECTORY:-/run/credentials/devuz-test.service}/devuz.test" 2>/dev/null || true)"
@@ -33,6 +34,7 @@ case "$mode" in
     backup)   exec /usr/lib/devuz/backup-test "$arg1" "$arg2" ;;
     ups)      exec /usr/lib/devuz/ups-test ;;
     stt)      exec /usr/lib/devuz/stt-test ;;
+    stt-gigaam) exec /usr/lib/devuz/stt-gigaam-test "$arg1" ;;
     emergency) systemctl --no-block isolate emergency.target ;;
     *)        echo "DEVUZ-TEST ERROR неизвестный режим «$mode»"; exit 1 ;;
 esac

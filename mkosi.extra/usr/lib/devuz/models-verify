@@ -23,9 +23,18 @@
 #   models-verify            — модель из /etc/devuz/llm-model;
 #   models-verify <имя>      — эта модель;
 #   models-verify --check <имя> — только проверить, ничего не писать;
-#   models-verify --stt [<имя>] — модель распознавания речи (whisper.cpp,
-#                  файл весов .bin) из /etc/devuz/stt-model; настройки сервера
-#                  речи — в /run/devuz/stt-env/stt.env;
+#   models-verify --stt [<имя>] — модель распознавания речи из
+#                  /etc/devuz/stt-model; движок решает строка format: манифеста:
+#                    ggml (или её нет)  — whisper.cpp, файл весов .bin;
+#                    onnx-gigaam        — GigaAM в ONNX: config.json,
+#                                         encoder.onnx (+ его данные),
+#                                         advance.onnx, tokens.json;
+#                  настройки сервера речи — в /run/devuz/stt-env/stt.env;
+#   models-verify --stt --engine whisper|gigaam — так зовут проверки служб
+#                  речи (devuz-stt-verify, devuz-stt-gigaam-verify): модель
+#                  другого движка — подпись проверена, дальше не смотрим и
+#                  ничего не пишем (код 0): её проверит служба своего движка,
+#                  а эту служба пропустит (ExecCondition=/usr/lib/devuz/stt-engine);
 #   models-verify --dir <каталог> <имя> — проверить другой каталог как модель
 #                  <имя> (так models-install проверяет <имя>.new до подмены):
 #                  пишет только штамп, номер выпуска и настройки сервера — нет.
@@ -37,6 +46,8 @@ root=${DEVUZ_MODELS_ROOT:-/var/lib/devuz/models}
 stamps=${DEVUZ_MODELS_STAMPS:-/var/lib/devuz/models-verified}
 releases=${DEVUZ_MODELS_RELEASES:-/var/lib/devuz/models-release}
 keyring=${DEVUZ_MODELS_KEYRING:-/usr/lib/devuz/keys/models.gpg}
+run=${DEVUZ_MODELS_RUN:-/run/devuz}
+want_engine=""
 fail() { echo "DEVUZ-MODELS ERROR ${name:-?}: $*"; exit 78; }
 
 write=1 kind=llm dir=""
@@ -44,11 +55,14 @@ while :; do
     case "${1:-}" in
         --check) write=0; shift ;;
         --stt) kind=stt; shift ;;
+        --engine) want_engine=${2:-}; [ -n "$want_engine" ] || fail "--engine без движка"; shift 2 ;;
         --dir) dir=${2:-}; [ -n "$dir" ] || fail "--dir без каталога"; shift 2 ;;
         *) break ;;
     esac
 done
-if [ "$kind" = stt ]; then cfg=/etc/devuz/stt-model ext=bin; else cfg=/etc/devuz/llm-model ext=gguf; fi
+if [ "$kind" = stt ]; then cfg=${DEVUZ_MODELS_STT_CFG:-/etc/devuz/stt-model}; else cfg=/etc/devuz/llm-model; fi
+case "$want_engine" in ''|whisper|gigaam) ;; *) fail "--engine — whisper или gigaam" ;; esac
+[ -z "$want_engine" ] || [ "$kind" = stt ] || fail "--engine — только с --stt"
 name=${1:-$(cat "$cfg" 2>/dev/null || true)}
 [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || fail "плохое имя модели «$name»"
 staged=0
@@ -69,6 +83,25 @@ if [ -f "$releases/$name" ]; then
     [[ "$have" =~ ^[0-9]{1,18}$ ]] || fail "запись выпуска $releases/$name испорчена («$have») — проверить руками"
 fi
 (( 10#$rel >= 10#$have )) || fail "откат: выпуск манифеста $rel меньше уже принятого $have"
+
+# Формат — после подписи: по нему выбирается движок речи.
+fmt=$(sed -n 's/^format:[[:space:]]*//p' "$dir/MANIFEST")
+[ "$(grep -c '^format:' "$dir/MANIFEST")" -le 1 ] || fail "в манифесте больше одной строки format:"
+engine=""
+if [ "$kind" = stt ]; then
+    case "$fmt" in
+        ''|ggml) engine=whisper ext=bin ;;
+        onnx-gigaam) engine=gigaam ext=onnx ;;
+        *) fail "модель речи формата «$fmt» не умеем (ggml — whisper.cpp, onnx-gigaam — GigaAM)" ;;
+    esac
+    if [ -n "$want_engine" ] && [ "$want_engine" != "$engine" ]; then
+        echo "DEVUZ-MODELS $name: подпись верна, модель для движка $engine — её проверяет служба этого движка"
+        exit 0
+    fi
+else
+    ext=gguf
+    [ "$fmt" != onnx-gigaam ] || fail "это модель речи (format: onnx-gigaam), а не чата"
+fi
 
 # Штамп: что именно проверено. Меняется любой файл (даже touch) — штамп не
 # совпадёт, и хеши считаются заново.
@@ -109,6 +142,11 @@ while read -r k a b c rest || [ -n "${k:-}" ]; do
 done <"$dir/MANIFEST"
 [ "$mname" = "$name" ] || fail "в манифесте имя «$mname», а каталог «$name»"
 [ -n "$first" ] || fail "в манифесте нет файла весов .$ext"
+if [ "$engine" = gigaam ]; then
+    for f in config.json encoder.onnx advance.onnx tokens.json; do
+        [ -n "${listed[$f]:-}" ] || fail "модели GigaAM не хватает файла $f в манифесте"
+    done
+fi
 for f in "$dir"/*; do
     b=${f##*/}
     case "$b" in MANIFEST|MANIFEST.sig) continue ;; esac
@@ -130,10 +168,13 @@ if [ "$write" = 1 ] && [ "$staged" = 0 ] && (( 10#$rel > 10#$have )); then
 fi
 [ "$staged" = 1 ] && exit 0
 if [ "$write" = 1 ] && [ "$kind" = stt ]; then
-    # Серверу речи — только путь к весам: ключа у whisper-server нет, к нему
-    # ходят через сокет, который видит только «Ядро».
-    mkdir -p /run/devuz/stt-env; chmod 700 /run/devuz/stt-env
-    ( umask 077; printf 'STT_MODEL=/models/%s/%s\n' "$name" "$first" >/run/devuz/stt-env/stt.env )
+    # Серверу речи — только путь к весам (whisper — файл .bin, GigaAM —
+    # каталог модели): ключа у сервера нет, к нему ходят через сокет, который
+    # видит только «Ядро».
+    mkdir -p "$run/stt-env"; chmod 700 "$run/stt-env"
+    if [ "$engine" = gigaam ]; then model_path=/models/$name; else model_path=/models/$name/$first; fi
+    ( umask 077; printf 'STT_MODEL=%s\n' "$model_path" >"$run/stt-env/stt.env" )
+    echo "DEVUZ-MODELS $name: движок речи $engine"
 elif [ "$write" = 1 ]; then
     # Ключ сервера модели — новый на каждую загрузку, читать может только
     # root: так к модели ходит только «Ядро» (токены, очередь, учёт), а не

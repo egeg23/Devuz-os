@@ -75,4 +75,56 @@ cmp -s "$t/r7b/w.gguf" "$t/models/tiny/w.gguf" && [ "$(cat "$t/release/tiny")" =
 echo мусор >"$t/release/tiny"
 out=$("$V" --check tiny 2>&1) && bad "испорченная запись выпуска принята" || ok "испорченная запись выпуска — отказ"
 
+# 4. Модель речи: движок — по формату подписанного манифеста.
+E=$PWD/mkosi.extra/usr/lib/devuz/stt-engine
+export DEVUZ_MODELS_RUN="$t/run" DEVUZ_MODELS_STT_CFG="$t/stt-model"
+spack() { # имя формат файл... — каталог в моделях, подписанный манифест
+    local n=$1 f=$2 d="$t/models/$1" x; shift 2
+    mkdir -p "$d"; printf 'name: %s\nrelease: 1\nversion: 1\nlicense: MIT\nformat: %s\n' "$n" "$f" >"$d/MANIFEST"
+    for x in "$@"; do head -c 4096 /dev/urandom >"$d/$x"
+        printf 'sha256 %s %s %s\n' "$(sha256sum <"$d/$x" | cut -d' ' -f1)" "$(stat -c %s "$d/$x")" "$x" >>"$d/MANIFEST"; done
+    gpg --batch -q --detach-sign --output "$d/MANIFEST.sig" "$d/MANIFEST"
+}
+spack wsp ggml ggml-small.bin
+spack gga onnx-gigaam config.json encoder.onnx encoder.data advance.onnx tokens.json
+spack ggb onnx-gigaam config.json encoder.onnx encoder.data advance.onnx
+spack ggx onnx-whatever w.bin
+env_is() { [ "$(cat "$t/run/stt-env/stt.env" 2>/dev/null)" = "STT_MODEL=$1" ]; }
+echo wsp >"$t/stt-model"; rm -rf "$t/run"
+out=$("$V" --stt --engine whisper 2>&1) && env_is /models/wsp/ggml-small.bin &&
+    ok "речь ggml, проверка whisper: сервер получает файл .bin" || bad "речь ggml: $out"
+"$E" whisper >/dev/null && ! "$E" gigaam >/dev/null && [ "$("$E")" = whisper ] &&
+    ok "stt-engine: модель ggml — служба whisper стартует, GigaAM пропускается" || bad "stt-engine при ggml"
+rm -rf "$t/run"
+out=$("$V" --stt --engine gigaam 2>&1) && [ ! -e "$t/run/stt-env/stt.env" ] &&
+    case "$out" in *"движка whisper"*) true ;; *) false ;; esac &&
+    ok "модель ggml, проверка GigaAM: подпись — да, дальше не смотрит и ничего не пишет" || bad "ggml, проверка GigaAM: $out"
+echo gga >"$t/stt-model"
+out=$("$V" --stt --engine gigaam 2>&1) && env_is /models/gga &&
+    ok "речь onnx-gigaam, проверка GigaAM: сервер получает каталог модели" || bad "речь onnx-gigaam: $out"
+"$E" gigaam >/dev/null && ! "$E" whisper >/dev/null && [ "$("$E")" = gigaam ] &&
+    ok "stt-engine: модель onnx-gigaam — служба GigaAM стартует, whisper пропускается" || bad "stt-engine при onnx-gigaam"
+out=$("$V" --stt --engine whisper 2>&1) && env_is /models/gga &&
+    ok "модель GigaAM, проверка whisper: ничего не трогает" || bad "GigaAM, проверка whisper: $out"
+echo ggb >"$t/stt-model"
+for e in gigaam ""; do
+    if out=$("$V" --stt ${e:+--engine "$e"} 2>&1); then bad "GigaAM без tokens.json принят (${e:-без --engine})"
+    else case "$out" in *tokens.json*) ok "GigaAM без tokens.json — отказ (${e:-без --engine})" ;; *) bad "GigaAM без tokens.json: $out" ;; esac; fi
+done
+# Чужая подпись — отказ у обеих проверок, до формата.
+cp "$t/models/gga/MANIFEST.sig" "$t/models/ggb/MANIFEST.sig"
+for e in whisper gigaam; do
+    out=$("$V" --stt --engine "$e" 2>&1) && bad "чужая подпись принята проверкой $e" ||
+        { case "$out" in *подпись*) ok "чужая подпись — отказ у проверки $e" ;; *) bad "чужая подпись, $e: $out" ;; esac; }
+done
+echo ggx >"$t/stt-model"
+out=$("$V" --stt 2>&1) && bad "неизвестный формат речи принят" ||
+    { case "$out" in *onnx-whatever*) ok "неизвестный формат речи — отказ" ;; *) bad "неизвестный формат: $out" ;; esac; }
+! "$E" whisper >/dev/null && ! "$E" gigaam >/dev/null && ok "stt-engine: неизвестный формат — не стартует ни одна служба" || bad "stt-engine при неизвестном формате"
+echo ../gga >"$t/stt-model"
+! "$E" gigaam >/dev/null && ok "stt-engine: имя с путём — отказ" || bad "stt-engine принял имя с путём"
+out=$("$V" --check gga 2>&1) && bad "модель речи принята как модель чата" ||
+    { case "$out" in *"модель речи"*) ok "onnx-gigaam как модель чата — отказ" ;; *) bad "onnx-gigaam как чат: $out" ;; esac; }
+out=$("$V" --engine gigaam --check gga 2>&1) && bad "--engine без --stt принят" || ok "--engine без --stt — отказ"
+
 [ "$fail" = 0 ] && echo "models-safe: OK" || { echo "models-safe: FAIL"; exit 1; }

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Распознавание речи: GigaAM Multilingual v2 (MIT) в ONNX, наш образ
+# (tools/images/stt-gigaam: onnxruntime и маленький сервер, тот же HTTP, что
+# у whisper-server). Русский и узбекский одной моделью, язык — auto.
+# Стартует, только если проверенная модель речи — формата onnx-gigaam
+# (ExecCondition; модель whisper — служба devuz-svc-stt, на том же сокете).
+# Сети у контейнера нет: сервер слушает только сокет /run/devuz/stt/stt.sock
+# (0600, root), к нему ходит «Ядро» (бэкенд stt в tasks.json).
+# Какая модель — /etc/devuz/stt-model; грузится, только если подпись
+# манифеста и хеши верны (devuz-stt-gigaam-verify). Модель — ~1,6 ГБ на диске и
+# ~3,5 ГБ памяти (веса разворачиваются из float16 в float32).
+# Речь — в фоновом ломте devuz-ai.slice и ниже чата по процессору (Nice).
+[Unit]
+Description=DevUz: распознавание речи (GigaAM)
+DefaultDependencies=no
+Wants=devuz-images.service
+After=basic.target devuz-images.service devuz-stt-gigaam-verify.service
+Requires=devuz-stt-gigaam-verify.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/etc/devuz/stt-model
+
+[Container]
+ContainerName=devuz-stt-gigaam
+Image=ghcr.io/egeg23/devuz-stt-gigaam:v1
+Pull=never
+Network=none
+Volume=/var/lib/devuz/models:/models:ro
+Volume=/run/devuz/stt:/run/stt
+EnvironmentFile=/run/devuz/stt-env/stt.env
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+HealthCmd=curl -fsS --unix-socket /run/stt/stt.sock -o /dev/null http://stt/health
+HealthInterval=10s
+HealthStartPeriod=300s
+HealthRetries=6
+HealthOnFailure=kill
+Notify=healthy
+
+[Service]
+ExecCondition=/usr/lib/devuz/stt-engine gigaam
+ExecStartPre=/usr/bin/mkdir -p /run/devuz/stt
+ExecStartPre=/usr/bin/chmod 700 /run/devuz/stt
+Slice=devuz-ai.slice
+Nice=10
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
