@@ -122,6 +122,9 @@ jobs:
       - name: Модели — защита от отката и подмена через .new (секунды)
         run: tests/models-safe.sh
 
+      - name: «Ядро» и речь — две модели по языку фразы, свои слова (секунды)
+        run: node --test tests/stt-text.test.js tests/core-stt.test.js
+
       - name: Речь GigaAM — разбор звука, признаки, сервер (секунды)
         run: |
           sudo apt-get install -y -q --no-install-recommends python3-numpy opus-tools >/dev/null
@@ -762,7 +765,7 @@ jobs:
           grep -q 'DEVUZ-STT-TEST OK' stt.log || { echo "::error::тест речи не прошёл"; rc=1; grep -E 'DEVUZ-STT-TEST ERROR' stt.log | head; }
           exit $rc
 
-      - name: Тест речи на GigaAM (модель с HTTP раннера, выбор движка, фразы → текст)
+      - name: Тест речи на GigaAM (модель с HTTP раннера, выбор движка, две модели, фразы → текст)
         if: env.SABOTAGE == 'none'
         run: |
           # Своя ВМ побольше: модель — 1,6 ГБ на диске и ~3,5 ГБ памяти, в ВМ по
@@ -773,7 +776,7 @@ jobs:
           export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=8G --cpus=4 --runtime-size=12G"
           export TEST_CRED=stt-gigaam,http://10.0.2.2:8088/ EXPECT_VERSION="$DEVUZ_VERSION" LOG=stt-gigaam.log TEST_TITLE="Тест речи на GigaAM"
           rc=0; tests/boot-test.sh || rc=$?
-          for k in DOWNLOAD STT_UP ENGINE_PICK SOCKET_ONLY RU_TEXT AUTO_LANG UZ_TEXT STATUS; do
+          for k in DOWNLOAD STT_UP ENGINE_PICK SOCKET_ONLY RU_TEXT AUTO_LANG UZ_TEXT UZ_LITE_SKIP UZ_UP UZ_ROUTE UZ_MODEL RU_ROUTE RU_MODEL WORDS UZ_FALLBACK UZ_DOWN STATUS; do
             line=$(grep -m1 -o "DEVUZ-STT-GIGAAM-TEST $k .*" stt-gigaam.log || true)
             echo "- ${line:-❌ нет DEVUZ-STT-GIGAAM-TEST $k}" >>"$GITHUB_STEP_SUMMARY"
             [ -n "$line" ] || rc=1

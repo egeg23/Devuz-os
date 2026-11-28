@@ -29,6 +29,10 @@ for u in caddy core llm stt office postgres cloudflared tailscale; do
     st=$(systemctl is-active "$unit" 2>/dev/null); st=${st:-inactive}
     svc="$svc${svc:+,}\"$u\":\"$st\""
 done
+# Вторая (узбекская) модель речи — только если настроена (режим «две модели»).
+if [ -e /etc/devuz/stt-model-uz ]; then
+    st=$(systemctl is-active devuz-svc-stt-uz.service 2>/dev/null); svc="$svc,\"stt-uz\":\"${st:-inactive}\""
+fi
 backup='{}'
 command -v devuz-backup >/dev/null && backup=$(devuz-backup status 2>/dev/null || echo '{}')
 [[ "$backup" == \{* ]] || backup='{}'

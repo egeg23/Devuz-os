@@ -8,8 +8,8 @@
 set -eu
 etc=/etc/devuz/office
 app=/etc/devuz/core/apps.d/office.json
-mkdir -p "$etc" /var/lib/devuz/office /etc/devuz/core/apps.d
-chmod 700 "$etc" /var/lib/devuz/office
+mkdir -p "$etc" /var/lib/devuz/office /etc/devuz/core/apps.d /var/lib/devuz/stt-words
+chmod 700 "$etc" /var/lib/devuz/office /var/lib/devuz/stt-words
 if [ ! -s "$etc/core-token" ]; then
     ( umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$etc/core-token.new" )
     mv "$etc/core-token.new" "$etc/core-token"

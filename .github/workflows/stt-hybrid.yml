@@ -69,6 +69,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true' && startsWith(matrix.id, 'gigaam')
         run: |
           set -a; . tools/stt-hybrid/models.lock; set +a
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg >/dev/null
           python3 -m venv /tmp/g
           /tmp/g/bin/pip -q install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchaudio==2.11.1
           /tmp/g/bin/pip -q install numpy==2.5.5 transformers==4.57.6 onnx==1.23.2 onnxruntime==1.32.0 \

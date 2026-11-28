@@ -27,6 +27,10 @@ Volume=/run/devuz/core:/run/devuz/core:ro
 Volume=/etc/devuz/office:/etc/devuz/office:ro
 Volume=/run/devuz/postgres:/run/devuz/postgres:ro
 Volume=/var/lib/devuz/office:/var/lib/devuz/office
+# Свои слова клиента для распознавания речи: «Офис» пишет words.txt, «Ядро»
+# читает (договор v4 в docs/plans/week-06.md). Отдельная папка — «Ядро» не
+# видит остальных данных «Офиса».
+Volume=/var/lib/devuz/stt-words:/var/lib/devuz/stt-words
 # «Состояние коробки» (devuz-status) — только чтение.
 Volume=/run/devuz/status:/run/devuz/status:ro
 Environment=OFFICE_PORT=8100 CORE_SOCKET=/run/devuz/core/core.sock CORE_TOKEN_FILE=/etc/devuz/office/core-token OFFICE_DATA=/var/lib/devuz/office PGHOST=/run/devuz/postgres PGUSER=office PGDATABASE=office OFFICE_DB_PASSWORD_FILE=/etc/devuz/office/db-password

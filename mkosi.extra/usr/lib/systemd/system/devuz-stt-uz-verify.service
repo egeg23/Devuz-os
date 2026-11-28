@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Проверка второй (узбекской) модели речи перед devuz-svc-stt-uz: подпись
+# манифеста и хеши — как у остальных моделей; модель только whisper.cpp
+# (format: ggml), другой формат — отказ. Модель — /etc/devuz/stt-model-uz.
+[Unit]
+Description=DevUz: проверка узбекской модели речи (подпись и хеши)
+DefaultDependencies=no
+After=basic.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/etc/devuz/stt-model-uz
+PartOf=devuz-svc-stt-uz.service
+OnFailure=devuz-alert@%n.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/devuz/models-verify --stt-uz
+Slice=devuz-ai.slice
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+StandardOutput=journal+console

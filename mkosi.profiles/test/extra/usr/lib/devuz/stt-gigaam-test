@@ -11,7 +11,12 @@
 #  4. через «Ядро» (задача stt) те же фразы, что у whisper: русская
 #     (голосовое OGG/Opus) при language=auto и узбекская (WAV) при
 #     language=uz → текст; замер времени;
-#  5. box.json для «Офиса» видит службу речи GigaAM.
+#  5. box.json для «Офиса» видит службу речи GigaAM;
+#  6. режим «две модели» (класс Про): вторая служба whisper на своём сокете
+#     (тестовая модель small вместо узбекской), «Ядро» шлёт language=uz ей,
+#     русское при auto — GigaAM (поле model, detected); свои слова клиента
+#     правят текст; узбекская служба остановлена — отвечает GigaAM; на Лайт
+#     вторая служба не запускается.
 # Потом — обычная самопроверка.
 set -u
 export LC_ALL=C.UTF-8
@@ -99,6 +104,47 @@ else say "ERROR при auto язык: $(head -c 200 /tmp/stt.out)"; fail=1; fi
 # Узбекский голос espeak-ng грубый: без подсказки GigaAM слышит в нём шум,
 # с language=uz — фразу целиком (сверено с torch в задаче gigaam-model).
 hear UZ_TEXT "$speech/uz.wav" uz 'assalom|alaykum|ertaga|soat'
+
+# 6. Две модели. Класс Про — заводской фиксацией (в ВМ 8 ГБ, по железу — Лайт).
+u=devuz-svc-stt-uz.service
+cp -a /usr/share/devuz/test-models/whisper-small-q5 "$models/whisper-small-q5"
+echo whisper-small-q5 >/etc/devuz/stt-model-uz
+systemctl reset-failed devuz-stt-uz-verify.service "$u" 2>/dev/null
+systemctl start "$u" 2>/dev/null
+if [ "$(systemctl is-active "$u")" != active ] && journalctl -b -u "$u" --no-pager -o cat | grep -q 'только на Про'; then
+    say "UZ_LITE_SKIP ok: на Лайт вторая модель речи не запускается"
+else
+    say "ERROR на Лайт вторая модель: $(systemctl is-active "$u")"; fail=1
+fi
+echo pro >/etc/devuz/box-class
+systemctl restart devuz-box-class.service; systemctl reload devuz-svc-core.service
+systemctl reset-failed devuz-stt-uz-verify.service "$u" 2>/dev/null
+t0=$(date +%s)
+if systemctl start "$u" && [ "$(stat -c '%a %U' /run/devuz/stt-uz/stt.sock 2>/dev/null)" = "600 root" ] &&
+    [ "$(podman inspect devuz-stt-uz --format '{{.HostConfig.NetworkMode}}' 2>&1)" = none ]; then
+    mem=$(systemctl show -P MemoryCurrent "$u" 2>/dev/null); [[ "$mem" =~ ^[0-9]+$ ]] && mem="$(( mem >> 20 )) МБ"
+    say "UZ_UP ok: вторая служба поднялась за $(( $(date +%s) - t0 )) с, без сети, сокет 0600 root; память ${mem:-?}, GigaAM $(systemctl is-active "$g")"
+else
+    say "ERROR вторая служба речи:"; journalctl -b -u devuz-stt-uz-verify -u "$u" --no-pager -n 40; fail=1
+fi
+field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" /tmp/stt.out; }
+hear UZ_ROUTE "$speech/uz.wav" uz 'sal[ao]m|салом|салам|ala[iy]kum|aleikum|uleikum|алайкум|ertaga|эртага'
+if [ "$(field model)" = stt-uz ]; then say "UZ_MODEL ok: language=uz — ответила вторая модель (model: stt-uz)"
+else say "ERROR language=uz: $(head -c 300 /tmp/stt.out)"; fail=1; fi
+mkdir -p /var/lib/devuz/stt-words
+printf '# слова клиента\nПроектус\n' >/var/lib/devuz/stt-words/words.txt
+hear RU_ROUTE "$speech/ru.ogg" auto 'завтра|совещани|проект'
+if [ "$(field model)" = stt ] && [ "$(field detected)" = ru ]; then say "RU_MODEL ok: русское при auto — GigaAM (model: stt, detected: ru)"
+else say "ERROR русское при auto: $(head -c 300 /tmp/stt.out)"; fail=1; fi
+if grep -q 'Проектус' /tmp/stt.out; then say "WORDS ok: свои слова клиента — «проекту» → «Проектус»"
+else say "ERROR свои слова не применились: $(head -c 300 /tmp/stt.out)"; fail=1; fi
+rm -f /var/lib/devuz/stt-words/words.txt
+systemctl stop "$u"
+hear UZ_FALLBACK "$speech/uz.wav" uz 'assalom|alaykum|ertaga|soat'
+if [ "$(field model)" = stt ]; then say "UZ_DOWN ok: вторая модель остановлена — отвечает GigaAM"
+else say "ERROR без второй модели: $(head -c 300 /tmp/stt.out)"; fail=1; fi
+rm -f /etc/devuz/box-class /etc/devuz/stt-model-uz; rm -rf "${models:?}/whisper-small-q5"
+systemctl restart devuz-box-class.service
 rm -f /etc/devuz/core/apps.d/test-stt.json; systemctl reload devuz-svc-core.service
 
 # 5. box.json для «Офиса».
@@ -112,6 +158,6 @@ fi
 # Убрать за собой.
 systemctl stop "$g" 2>/dev/null
 rm -f /etc/devuz/stt-model; rm -rf "${d:?}"
-systemctl reset-failed devuz-stt-verify.service devuz-stt-gigaam-verify.service "$g" "$w" 'devuz-alert@*' 2>/dev/null
+systemctl reset-failed devuz-stt-verify.service devuz-stt-gigaam-verify.service devuz-stt-uz-verify.service "$g" "$w" devuz-svc-stt-uz.service 'devuz-alert@*' 2>/dev/null
 if [ "$fail" -eq 0 ]; then say OK; else say FAIL; fi
 systemctl start --no-block devuz-selftest.service

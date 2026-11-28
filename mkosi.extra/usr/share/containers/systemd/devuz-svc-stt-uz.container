@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Вторая модель речи — узбекская (режим «две модели», Про и Джарвис):
+# whisper.cpp (тот же наш образ, что у devuz-svc-stt) с дообученной под
+# узбекский моделью (rubaistt). Основная модель (GigaAM) отвечает на русское,
+# эта — на узбекское и смешанное: выбирает «Ядро» (задача stt, поле uz в
+# таблице коробки, договор v4 в docs/plans/week-06.md).
+# Сети у контейнера нет: сервер слушает 127.0.0.1:8082 только внутри себя,
+# наружу — сокет /run/devuz/stt-uz/stt.sock (0600, root), к нему ходит только
+# «Ядро». Модель — /etc/devuz/stt-model-uz, грузится, только если подпись и
+# хеши верны (devuz-stt-uz-verify). Нет настройки — службы нет; на Лайт
+# (память) — пропускается (ExecCondition), «Ядро» шлёт всё основной модели.
+# Речь — в фоновом ломте devuz-ai.slice и ниже чата по процессору (Nice).
+[Unit]
+Description=DevUz: распознавание речи, узбекская модель (whisper.cpp)
+DefaultDependencies=no
+Wants=devuz-images.service
+After=basic.target devuz-images.service devuz-box-class.service devuz-stt-uz-verify.service
+Requires=devuz-stt-uz-verify.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/etc/devuz/stt-model-uz
+
+[Container]
+ContainerName=devuz-stt-uz
+Image=ghcr.io/egeg23/devuz-whisper:v1.9.5
+Pull=never
+Network=none
+Volume=/var/lib/devuz/models:/models:ro
+Volume=/run/devuz/stt-uz:/run/stt
+EnvironmentFile=/run/devuz/stt-uz-env/stt.env
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:8082/health
+HealthInterval=10s
+HealthStartPeriod=300s
+HealthRetries=6
+HealthOnFailure=kill
+Notify=healthy
+
+[Service]
+ExecCondition=/usr/lib/devuz/stt-uz-allowed
+ExecStartPre=/usr/bin/mkdir -p /run/devuz/stt-uz
+ExecStartPre=/usr/bin/chmod 700 /run/devuz/stt-uz
+Slice=devuz-ai.slice
+Nice=10
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
