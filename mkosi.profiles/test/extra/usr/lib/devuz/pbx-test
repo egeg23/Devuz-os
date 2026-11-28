@@ -45,6 +45,7 @@ fi
 # 2–3. Про: «оператор», настройки, запуск.
 echo pro >/etc/devuz/box-class; systemctl restart devuz-box-class.service
 # Распознавание: тестовая модель whisper small за «Ядром» (задача stt тестовой таблицы).
+mkdir -p /var/lib/devuz/models
 cp -a /usr/share/devuz/test-models/whisper-small-q5 /var/lib/devuz/models/
 echo whisper-small-q5 >/etc/devuz/stt-model
 systemctl reset-failed devuz-stt-verify.service devuz-svc-stt.service 2>/dev/null

@@ -800,7 +800,7 @@ jobs:
       - name: Тест АТС (Лайт пропускает, права, файрвол, звонки, записи, расшифровка, уборка)
         if: env.SABOTAGE == 'none'
         run: |
-          export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=4G --cpus=4"
+          export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=4G --cpus=4 --runtime-size=12G"
           export TEST_CRED=pbx EXPECT_VERSION="$DEVUZ_VERSION" LOG=pbx.log TEST_TITLE="Тест АТС" TEST_TIMEOUT=1500
           rc=0; tests/boot-test.sh || rc=$?
           for k in LITE_SKIP PBX_UP LEAST_PRIV FIREWALL_OPEN TRUNK_REGISTERED PHONES_REGISTERED CALL_INTERNAL CALL_IN CALL_OUT EVENTS \
