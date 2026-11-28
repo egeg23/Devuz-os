@@ -88,8 +88,9 @@ fw=$(nft list table inet devuz 2>&1)
 if systemctl is-active --quiet devuz-firewall.service && ! systemctl is-enabled --quiet nftables.service 2>/dev/null &&
    grep -q 'hook input priority filter; policy drop' <<<"$fw" && grep -q 'hook forward priority filter; policy drop' <<<"$fw" &&
    grep -q 'tcp dport { 80, 443 } accept' <<<"$fw" && grep -q 'udp dport 5353 accept' <<<"$fw" &&
-   ! grep -qE 'dport.*(8081|8090|8100|5432|3493)' <<<"$fw"; then
-    say "FIREWALL ok: входящее — drop, открыты 80/443, mDNS, поддержка"
+   ! grep -qE 'dport.*(8081|8090|8100|5432|3493)' <<<"$fw" &&
+   grep -q 'set pbx_lan4' <<<"$fw" && ! grep -q 'elements' <<<"$fw"; then
+    say "FIREWALL ok: входящее — drop, открыты 80/443, mDNS, поддержка; SIP АТС закрыт (наборы pbx_* пусты)"
 else
     say "ERROR файрвол: $(systemctl is-active devuz-firewall.service) / $(head -c 400 <<<"$fw")"; fail=1
 fi
