@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Что гоняет замер гибрида (stt-hybrid.yml). Отпечаток этого файла, prepare.py
+# и gigaam_run.py — ключ кэша текстов моделей: правка правила языка
+# (core/stt-lang.js) их не трогает, и пересчёт гибрида идёт минуты.
+WHISPER_TAG=v1.9.5
+WHISPER_COMMIT=d1be6fde11ac6e0407606b4e42fe72d34add8037
+OPENAI_WHISPER_COMMIT=86098128c0b4f24f0e2aa2994de830614b474227
+RUBAI_REPO=islomov/rubaistt_v2_medium
+RUBAI_SHA=af4601176140501f8ffbced420f6e2e23c9bb071
+RUBAI_Q=q5_0
+GIGAAM_REPO=ai-sage/GigaAM-Multilingual-v2
+GIGAAM_REV=c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8
+N_SETS="50 30 40"
