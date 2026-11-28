@@ -127,4 +127,26 @@ out=$("$V" --check gga 2>&1) && bad "модель речи принята как
     { case "$out" in *"модель речи"*) ok "onnx-gigaam как модель чата — отказ" ;; *) bad "onnx-gigaam как чат: $out" ;; esac; }
 out=$("$V" --engine gigaam --check gga 2>&1) && bad "--engine без --stt принят" || ok "--engine без --stt — отказ"
 
+# 5. Вторая модель речи — узбекская (режим «две модели»): только whisper,
+#    свои настройки в stt-uz-env, основную модель не трогает.
+export DEVUZ_MODELS_STT_UZ_CFG="$t/stt-model-uz"
+rm -rf "$t/run"; echo wsp >"$t/stt-model-uz"
+out=$("$V" --stt-uz 2>&1) && [ "$(cat "$t/run/stt-uz-env/stt.env" 2>/dev/null)" = "STT_MODEL=/models/wsp/ggml-small.bin" ] &&
+    [ ! -e "$t/run/stt-env/stt.env" ] &&
+    ok "узбекская модель ggml: настройки в stt-uz-env, основная не тронута" || bad "узбекская модель ggml: $out"
+echo gga >"$t/stt-model-uz"; rm -rf "$t/run"
+out=$("$V" --stt-uz 2>&1) && bad "узбекская модель GigaAM принята" ||
+    { case "$out" in *"только whisper"*) [ ! -e "$t/run/stt-uz-env/stt.env" ] && ok "узбекская модель не whisper — отказ, ничего не записано" || bad "узбекская GigaAM: записано" ;; *) bad "узбекская GigaAM: $out" ;; esac; }
+out=$("$V" --stt-uz --engine whisper 2>&1) && bad "--stt-uz с --engine принят" || ok "--stt-uz с --engine — отказ"
+rm -f "$t/stt-model-uz"
+A=$PWD/mkosi.extra/usr/lib/devuz/stt-uz-allowed
+for c in lite pro jarvis; do
+    printf '{"class":"%s","source":"hardware"}\n' "$c" >"$t/box.json"
+    if DEVUZ_BOX_JSON="$t/box.json" "$A" >/dev/null; then got=да; else got=нет; fi
+    want=да; [ "$c" = lite ] && want=нет
+    [ "$got" = "$want" ] && ok "вторая модель речи на классе $c: $got" || bad "вторая модель речи на классе $c: $got"
+done
+DEVUZ_BOX_JSON="$t/nope.json" "$A" >/dev/null && bad "класс не определён — вторая модель запущена" || ok "класс не определён — вторая модель не запускается"
+out=$("$V" --stt-uz 2>&1) && bad "узбекская модель без настройки принята" || ok "нет /etc/devuz/stt-model-uz — отказ"
+
 [ "$fail" = 0 ] && echo "models-safe: OK" || { echo "models-safe: FAIL"; exit 1; }

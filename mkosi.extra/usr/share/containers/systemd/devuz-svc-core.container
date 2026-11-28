@@ -25,6 +25,10 @@ Volume=/run/devuz/llm-key:/run/devuz/llm-key:ro
 # — GigaAM, по формату модели; ключа у серверов речи нет — мимо «Ядра» к ним
 # не пройти: сокет 0600, root).
 Volume=/run/devuz/stt:/run/devuz/stt:ro
+# Вторая модель речи — узбекская (devuz-svc-stt-uz, Про и Джарвис).
+Volume=/run/devuz/stt-uz:/run/devuz/stt-uz:ro
+# Свои слова клиента для распознавания речи (пишет «Офис», договор v4).
+Volume=/var/lib/devuz/stt-words:/var/lib/devuz/stt-words:ro
 Exec=node /app/server.js
 HealthCmd=node /app/health.js
 HealthInterval=10s
@@ -39,7 +43,7 @@ NoNewPrivileges=true
 PodmanArgs=--oom-score-adj=-900
 
 [Service]
-ExecStartPre=/usr/bin/mkdir -p /etc/devuz/core/apps.d /var/lib/devuz/core /run/devuz/core /run/devuz/box /run/devuz/llm-key /run/devuz/stt
+ExecStartPre=/usr/bin/mkdir -p /etc/devuz/core/apps.d /var/lib/devuz/core /run/devuz/core /run/devuz/box /run/devuz/llm-key /run/devuz/stt /run/devuz/stt-uz /var/lib/devuz/stt-words
 TimeoutStartSec=120
 Slice=devuz-ui.slice
 # systemctl reload devuz-svc-core — перечитать таблицу задач и приложения.

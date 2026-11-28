@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Можно ли на этой коробке вторую (узбекскую) модель речи — ExecCondition=
+# службы devuz-svc-stt-uz. Режим «две модели» держит в памяти GigaAM (~3,5 ГБ)
+# и whisper medium (~1,5–2 ГБ) сразу — только Про и старше. На Лайт (и если
+# класс не определён) служба пропускается без ошибки, «Ядро» шлёт всё
+# основной модели, как в режиме одной модели.
+box=${DEVUZ_BOX_JSON:-/run/devuz/box/box.json}
+class=$(sed -n 's/.*"class":"\([a-z-]*\)".*/\1/p' "$box" 2>/dev/null)
+case "$class" in
+    pro|premium|jarvis|jarvis-max) exit 0 ;;
+esac
+echo "DEVUZ-STT вторая модель речи — только на Про и старше, а класс коробки «${class:-?}»: пропускаю"
+exit 1

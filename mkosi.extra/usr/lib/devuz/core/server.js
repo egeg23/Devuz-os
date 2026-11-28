@@ -17,6 +17,9 @@
 //                                 тот же HTTP (/inference, verbose_json), «Ядру»
 //                                 разница не видна; GigaAM при auto язык не
 //                                 называет — language: null.
+//                                 Ещё: model — какая модель отвечала;
+//                                 detected — язык фразы по тексту (только
+//                                 режим «две модели» при auto, договор v4).
 // Токен приложения — Authorization: Bearer <токен>. На коробке хранится
 // только sha256 токена: /etc/devuz/core/apps.d/<приложение>.json
 //   {"token_sha256": "...", "tasks": ["chat"], "priority": "staff"}
@@ -41,13 +44,21 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const anthropic = require(path.join(__dirname, "anthropic.js"));
 const pq = require(path.join(__dirname, "queue.js"));
+const sttLang = require(path.join(__dirname, "stt-lang.js"));
+const sttWords = require(path.join(__dirname, "stt-words.js"));
 
-const TASKS_ETC = "/etc/devuz/core/tasks.json";
-const TASKS_USR_DIR = "/usr/share/devuz/core";
-const BOX_JSON = "/run/devuz/box/box.json";
-const APPS_DIR = "/etc/devuz/core/apps.d";
-const USAGE_DIR = "/var/lib/devuz/core";
-const SOCK = "/run/devuz/core/core.sock";
+// DEVUZ_CORE_ROOT и DEVUZ_CORE_PORT — только для проверки на раннере
+// (tests/core-stt.test.js): все пути под временной папкой, свой порт. Служба
+// коробки их не задаёт.
+const ROOT = process.env.DEVUZ_CORE_ROOT || "";
+const PORT = Number(process.env.DEVUZ_CORE_PORT) || 8090;
+const TASKS_ETC = ROOT + "/etc/devuz/core/tasks.json";
+const TASKS_USR_DIR = ROOT + "/usr/share/devuz/core";
+const BOX_JSON = ROOT + "/run/devuz/box/box.json";
+const APPS_DIR = ROOT + "/etc/devuz/core/apps.d";
+const USAGE_DIR = ROOT + "/var/lib/devuz/core";
+const SOCK = ROOT + "/run/devuz/core/core.sock";
+const WORDS_FILE = ROOT + "/var/lib/devuz/stt-words/words.txt";
 const PRIORITIES = ["live", "chat", "staff", "night"];
 const BODY_LIMIT = 2 << 20; // 2 МБ: текстовым задачам больше не нужно
 const AUDIO_LIMIT = 50 << 20; // запись совещания на час в Opus — ~30 МБ
@@ -75,7 +86,14 @@ function checkTasks(t) {
   const tasks = new Map();
   for (const [name, r] of Object.entries(t.tasks)) {
     if (!r || !backends.has(r.backend) || typeof r.model !== "string") throw new Error(`задача «${name}»: нет такого бэкенда или model`);
-    tasks.set(name, { backend: r.backend, model: r.model });
+    const route = { backend: r.backend, model: r.model };
+    // Вторая модель речи — узбекская (режим «две модели», договор v4).
+    if (r.uz !== undefined) {
+      if (!r.uz || !backends.has(r.uz.backend) || typeof r.uz.model !== "string" || r.uz.backend === r.backend)
+        throw new Error(`задача «${name}»: uz — { backend, model } другого бэкенда`);
+      route.uz = { backend: r.uz.backend, model: r.uz.model };
+    }
+    tasks.set(name, route);
   }
   const unavailable = new Map();
   for (const [name, why] of Object.entries(t.unavailable || {})) if (typeof why === "string") unavailable.set(name, why);
@@ -361,6 +379,18 @@ async function chat(req, res, app, fmt) {
 // GigaAM с тем же HTTP — tools/images/stt-gigaam) — multipart.
 // Очередь та же, что у чата, но у речи свой бэкенд: длинная запись не держит
 // чат, а приоритет приложения работает так же.
+//
+// Режим «две модели» (Про и Джарвис, договор v4): у задачи в таблице есть
+// поле uz — бэкенд узбекской модели (whisper, rubaistt) на своём сокете.
+//   language=uz   → сразу узбекская модель;
+//   language=ru|en → основная (GigaAM);
+//   language=auto → основная, потом язык по тексту кодом (core/stt-lang.js):
+//                   узбекская или смешанная фраза — повтор на узбекской.
+// Узбекской модели нет (сокета нет, служба не поднялась) — всё идёт на
+// основную, как в режиме одной модели. В ответе — какая модель отвечала
+// (model) и, если язык решал код, что он решил (detected).
+// Свои слова клиента (core/stt-words.js): подсказка whisper-серверу и
+// исправление текста любого движка.
 async function transcribe(req, res, app, url) {
   const task = url.searchParams.get("model") || "stt";
   if (!TASKS.tasks.has(task)) {
@@ -377,59 +407,105 @@ async function transcribe(req, res, app, url) {
     throw e;
   }
   if (!audio.length) return fail(res, 400, "invalid_request_error", "пустое тело: нужен сам файл записи");
-  const route = TASKS.tasks.get(task), bname = route.backend, be = TASKS.backends.get(bname);
+  const route = TASKS.tasks.get(task);
   let prio = app.priority;
   const asked = String(req.headers["x-devuz-priority"] || "");
   if (PRIORITIES.includes(asked) && PRIORITIES.indexOf(asked) > PRIORITIES.indexOf(prio)) prio = asked;
+  const words = sttWords.load(WORDS_FILE);
+  const hint = sttWords.prompt(words);
+  const ctx = { app, task, prio, audio, hint, res };
+  // Узбекская модель готова: в таблице есть и её сокет на месте.
+  const uzBe = route.uz && TASKS.backends.get(route.uz.backend);
+  const uzReady = !!(uzBe && (!uzBe.socket || fs.existsSync(uzBe.socket)));
+
+  let r, detected;
+  if (lang === "uz" && uzReady) {
+    r = await askStt(ctx, route.uz, "uz");
+    // Узбекская модель недоступна — основная тоже знает узбекский.
+    if (r.status === 503 && !r.gone) r = await askStt(ctx, route, "uz");
+  } else {
+    r = await askStt(ctx, route, lang);
+    if (r.ok && lang === "auto" && uzReady) {
+      detected = sttLang.detect(r.out.text).lang;
+      if (detected === "uz" || detected === "mixed") {
+        const r2 = await askStt(ctx, route.uz, "uz");
+        if (r2.ok) r = r2; // не вышло — остаётся ответ основной модели
+        else if (r2.gone) r = r2;
+      }
+    }
+  }
+  ctx.audio = null; audio = null;
+  if (r.gone || res.destroyed) return;
+  if (!r.ok) return fail(res, r.status, r.type, r.message, r.extra);
+  const out = r.out;
+  if (words.length) {
+    out.text = sttWords.correct(out.text, words);
+    for (const sg of out.segments) sg.text = sttWords.correct(sg.text, words);
+  }
+  out.model = r.model;
+  if (detected !== undefined) out.detected = detected;
+  send(res, 200, out, { "x-devuz-task": task, "x-devuz-priority": prio, "x-devuz-model": r.model });
+}
+
+// Один вызов сервера речи: очередь бэкенда, запрос, учёт. Не пишет клиенту —
+// возвращает { ok, out, model } или { ok: false, status, type, message }.
+async function askStt(ctx, route, lang) {
+  const { app, task, prio, audio, hint, res } = ctx;
+  const bname = route.backend, be = TASKS.backends.get(bname), model = route.model;
   const t0 = Date.now();
-  const bytes = audio.length;
-  const rec = (x) => usage({ ts: new Date().toISOString(), app: app.id, task, model: route.model, prio, audio_bytes: bytes, ...x });
+  const rec = (x) => usage({ ts: new Date().toISOString(), app: app.id, task, model, prio, audio_bytes: audio.length, ...x });
+  const bad = (status, type, message, extra) => ({ ok: false, status, type, message, extra, model });
+  if (res.destroyed) return { ok: false, gone: true };
   const w = enqueue(bname, prio);
-  if (!w) { rec({ wait_ms: 0, ms: 0, status: 429 }); return fail(res, 429, "rate_limit_error", "коробка занята, повторите позже", { "retry-after": "10" }); }
+  if (!w) { rec({ wait_ms: 0, ms: 0, status: 429 }); return bad(429, "rate_limit_error", "коробка занята, повторите позже", { "retry-after": "10" }); }
   let gone = false;
   const onGone = () => { gone = true; cancel(bname, w); };
   res.on("close", onGone);
   const ok = await w.ready;
   res.off("close", onGone);
-  if (!ok) { rec({ wait_ms: Date.now() - t0, ms: Date.now() - t0, status: 503 }); if (!gone) fail(res, 503, "overloaded_error", `очередь не дошла за ${be.maxWaitMs / 1000} с`, { "retry-after": "30" }); return; }
-  if (gone || res.destroyed) { release(bname); return; }
+  if (!ok) { rec({ wait_ms: Date.now() - t0, ms: Date.now() - t0, status: 503 }); return gone ? { ok: false, gone: true } : bad(503, "overloaded_error", `очередь не дошла за ${be.maxWaitMs / 1000} с`, { "retry-after": "30" }); }
+  if (gone || res.destroyed) { release(bname); return { ok: false, gone: true }; }
   const waited = Date.now() - t0;
-  let done = false;
-  const finish = (x) => { if (done) return; done = true; release(bname); rec({ wait_ms: waited, ms: Date.now() - t0, ...x }); };
-  const boundary = "devuz" + crypto.randomBytes(12).toString("hex");
-  const field = (k, v) => `--${boundary}\r\ncontent-disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
-  const body = Buffer.concat([
-    Buffer.from(field("response_format", "verbose_json") + field("temperature", "0.0") + field("language", lang) +
-      `--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="audio"\r\ncontent-type: application/octet-stream\r\n\r\n`),
-    audio, Buffer.from(`\r\n--${boundary}--\r\n`)]);
-  audio = null;
-  const target = new URL(be.url + "/inference");
-  const opts = { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${boundary}`, "content-length": body.length } };
-  if (be.socket) Object.assign(opts, { socketPath: be.socket, path: target.pathname });
-  if (be.keyFile) { try { opts.headers.authorization = "Bearer " + fs.readFileSync(be.keyFile, "utf8").trim(); } catch {} }
-  const mod = !be.socket && target.protocol === "https:" ? https : http;
-  const onResp = (r) => {
-    const parts = []; let size = 0;
-    r.on("data", (c) => { size += c.length; if (size <= 8 << 20) parts.push(c); });
-    r.on("end", () => {
-      let j = null;
-      try { j = JSON.parse(Buffer.concat(parts).toString("utf8")); } catch {}
-      if (r.statusCode !== 200 || !j || j.error || size > 8 << 20) {
-        finish({ status: r.statusCode === 200 ? 502 : r.statusCode || 502 });
-        return fail(res, r.statusCode === 200 ? 502 : r.statusCode || 502, "api_error", "распознавание не удалось: " + String(j && j.error || r.statusCode).slice(0, 300));
-      }
-      const segments = (Array.isArray(j.segments) ? j.segments : []).map((x) => ({ start: Number(x.start) || 0, end: Number(x.end) || 0, text: String(x.text || "").trim() }));
-      const out = { text: String(j.text || "").trim(), language: typeof j.language === "string" ? j.language : null, duration: Number(j.duration) || null, segments };
-      finish({ status: 200, audio_s: out.duration });
-      send(res, 200, out, { "x-devuz-task": task, "x-devuz-priority": prio });
-    });
-    r.on("close", () => { if (r.complete) return; finish({ status: 502 }); res.destroy(); });
-  };
-  const up = be.socket ? http.request(opts, onResp) : mod.request(target, opts, onResp);
-  up.setTimeout(be.timeoutMs, () => up.destroy(Object.assign(new Error(`распознавание молчит дольше ${be.timeoutMs / 1000} с`), { timeout: true })));
-  up.on("error", (e) => { const code = e.timeout ? 504 : 503; finish({ status: code }); if (!res.headersSent) fail(res, code, "unavailable", "распознавание недоступно: " + e.message); else res.destroy(); });
-  res.on("close", () => { if (!done) { up.destroy(); finish({ status: 499 }); } });
-  up.end(body);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (x, result) => { if (done) return; done = true; release(bname); rec({ wait_ms: waited, ms: Date.now() - t0, ...x }); resolve(result); };
+    const boundary = "devuz" + crypto.randomBytes(12).toString("hex");
+    const field = (k, v) => `--${boundary}\r\ncontent-disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+    // Подсказку (свои слова) берёт whisper-server; GigaAM поле пропускает.
+    // carry_initial_prompt — подсказка у каждого 30-секундного окна.
+    const extra = hint ? field("prompt", hint) + field("carry_initial_prompt", "true") : "";
+    const body = Buffer.concat([
+      Buffer.from(field("response_format", "verbose_json") + field("temperature", "0.0") + field("language", lang) + extra +
+        `--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="audio"\r\ncontent-type: application/octet-stream\r\n\r\n`, "utf8"),
+      audio, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+    const target = new URL(be.url + "/inference");
+    const opts = { method: "POST", headers: { "content-type": `multipart/form-data; boundary=${boundary}`, "content-length": body.length } };
+    if (be.socket) Object.assign(opts, { socketPath: be.socket, path: target.pathname });
+    if (be.keyFile) { try { opts.headers.authorization = "Bearer " + fs.readFileSync(be.keyFile, "utf8").trim(); } catch {} }
+    const mod = !be.socket && target.protocol === "https:" ? https : http;
+    const onResp = (r) => {
+      const parts = []; let size = 0;
+      r.on("data", (c) => { size += c.length; if (size <= 8 << 20) parts.push(c); });
+      r.on("end", () => {
+        let j = null;
+        try { j = JSON.parse(Buffer.concat(parts).toString("utf8")); } catch {}
+        if (r.statusCode !== 200 || !j || j.error || size > 8 << 20) {
+          const code = r.statusCode === 200 ? 502 : r.statusCode || 502;
+          return finish({ status: code }, bad(code, "api_error", "распознавание не удалось: " + String(j && j.error || r.statusCode).slice(0, 300)));
+        }
+        const segments = (Array.isArray(j.segments) ? j.segments : []).map((x) => ({ start: Number(x.start) || 0, end: Number(x.end) || 0, text: String(x.text || "").trim() }));
+        const out = { text: String(j.text || "").trim(), language: typeof j.language === "string" ? j.language : null, duration: Number(j.duration) || null, segments };
+        finish({ status: 200, audio_s: out.duration }, { ok: true, out, model });
+      });
+      r.on("close", () => { if (r.complete) return; finish({ status: 502 }, bad(502, "api_error", "распознавание оборвалось")); });
+    };
+    const up = be.socket ? http.request(opts, onResp) : mod.request(target, opts, onResp);
+    up.setTimeout(be.timeoutMs, () => up.destroy(Object.assign(new Error(`распознавание молчит дольше ${be.timeoutMs / 1000} с`), { timeout: true })));
+    up.on("error", (e) => { const code = e.timeout ? 504 : 503; finish({ status: code }, bad(code, "unavailable", "распознавание недоступно: " + e.message)); });
+    const onClose = () => { if (!done) { up.destroy(); finish({ status: 499 }, { ok: false, gone: true }); } };
+    res.once("close", onClose);
+    up.end(body);
+  });
 }
 
 function health(res) {
@@ -460,7 +536,7 @@ async function handle(req, res) {
 
 const onRequest = (req, res) => handle(req, res).catch((e) => { log("ошибка", e.stack); fail(res, 500, "api_error", "внутренняя ошибка"); });
 const server = http.createServer(onRequest);
-server.listen(8090, "127.0.0.1", () => log("слушаю 127.0.0.1:8090"));
+server.listen(PORT, "127.0.0.1", () => log(`слушаю 127.0.0.1:${PORT}`));
 try { fs.mkdirSync(path.dirname(SOCK), { recursive: true }); fs.rmSync(SOCK, { force: true }); } catch {}
 const sockServer = http.createServer(onRequest);
 sockServer.listen(SOCK, () => { fs.chmodSync(SOCK, 0o666); log("слушаю", SOCK); });

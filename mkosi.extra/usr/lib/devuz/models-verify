@@ -35,6 +35,11 @@
 #                  другого движка — подпись проверена, дальше не смотрим и
 #                  ничего не пишем (код 0): её проверит служба своего движка,
 #                  а эту служба пропустит (ExecCondition=/usr/lib/devuz/stt-engine);
+#   models-verify --stt-uz [<имя>] — вторая модель речи, узбекская (режим «две
+#                  модели», Про и Джарвис): /etc/devuz/stt-model-uz, только
+#                  whisper.cpp (format: ggml или нет строки) — другой формат
+#                  ошибка; настройки — в /run/devuz/stt-uz-env/stt.env
+#                  (служба devuz-svc-stt-uz, проверка devuz-stt-uz-verify);
 #   models-verify --dir <каталог> <имя> — проверить другой каталог как модель
 #                  <имя> (так models-install проверяет <имя>.new до подмены):
 #                  пишет только штамп, номер выпуска и настройки сервера — нет.
@@ -48,6 +53,7 @@ releases=${DEVUZ_MODELS_RELEASES:-/var/lib/devuz/models-release}
 keyring=${DEVUZ_MODELS_KEYRING:-/usr/lib/devuz/keys/models.gpg}
 run=${DEVUZ_MODELS_RUN:-/run/devuz}
 want_engine=""
+uz=0
 fail() { echo "DEVUZ-MODELS ERROR ${name:-?}: $*"; exit 78; }
 
 write=1 kind=llm dir=""
@@ -55,12 +61,15 @@ while :; do
     case "${1:-}" in
         --check) write=0; shift ;;
         --stt) kind=stt; shift ;;
+        --stt-uz) kind=stt uz=1; shift ;;
         --engine) want_engine=${2:-}; [ -n "$want_engine" ] || fail "--engine без движка"; shift 2 ;;
         --dir) dir=${2:-}; [ -n "$dir" ] || fail "--dir без каталога"; shift 2 ;;
         *) break ;;
     esac
 done
-if [ "$kind" = stt ]; then cfg=${DEVUZ_MODELS_STT_CFG:-/etc/devuz/stt-model}; else cfg=/etc/devuz/llm-model; fi
+if [ "$uz" = 1 ]; then cfg=${DEVUZ_MODELS_STT_UZ_CFG:-/etc/devuz/stt-model-uz}
+elif [ "$kind" = stt ]; then cfg=${DEVUZ_MODELS_STT_CFG:-/etc/devuz/stt-model}; else cfg=/etc/devuz/llm-model; fi
+[ "$uz" = 0 ] || [ -z "$want_engine" ] || fail "--stt-uz — без --engine (узбекская модель — только whisper)"
 case "$want_engine" in ''|whisper|gigaam) ;; *) fail "--engine — whisper или gigaam" ;; esac
 [ -z "$want_engine" ] || [ "$kind" = stt ] || fail "--engine — только с --stt"
 name=${1:-$(cat "$cfg" 2>/dev/null || true)}
@@ -94,6 +103,8 @@ if [ "$kind" = stt ]; then
         onnx-gigaam) engine=gigaam ext=onnx ;;
         *) fail "модель речи формата «$fmt» не умеем (ggml — whisper.cpp, onnx-gigaam — GigaAM)" ;;
     esac
+    # Вторая (узбекская) модель — только whisper: её служба — whisper-server.
+    [ "$uz" = 0 ] || [ "$engine" = whisper ] || fail "узбекская модель речи — только whisper.cpp (format: ggml), а у этой «$fmt»"
     if [ -n "$want_engine" ] && [ "$want_engine" != "$engine" ]; then
         echo "DEVUZ-MODELS $name: подпись верна, модель для движка $engine — её проверяет служба этого движка"
         exit 0
@@ -171,9 +182,10 @@ if [ "$write" = 1 ] && [ "$kind" = stt ]; then
     # Серверу речи — только путь к весам (whisper — файл .bin, GigaAM —
     # каталог модели): ключа у сервера нет, к нему ходят через сокет, который
     # видит только «Ядро».
-    mkdir -p "$run/stt-env"; chmod 700 "$run/stt-env"
+    envd=$run/stt-env; [ "$uz" = 1 ] && envd=$run/stt-uz-env
+    mkdir -p "$envd"; chmod 700 "$envd"
     if [ "$engine" = gigaam ]; then model_path=/models/$name; else model_path=/models/$name/$first; fi
-    ( umask 077; printf 'STT_MODEL=%s\n' "$model_path" >"$run/stt-env/stt.env" )
+    ( umask 077; printf 'STT_MODEL=%s\n' "$model_path" >"$envd/stt.env" )
     echo "DEVUZ-MODELS $name: движок речи $engine"
 elif [ "$write" = 1 ]; then
     # Ключ сервера модели — новый на каждую загрузку, читать может только
