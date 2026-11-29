@@ -23,6 +23,15 @@ FROM ${BASE}
 # curl — проверка здоровья.
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 opus-tools socat curl \
  && rm -rf /var/lib/apt/lists/*
+# Детектор речи для whisper-server (--vad): Silero VAD v6.2.0 в формате ggml
+# (MIT, ~0,9 МБ), закреплён коммитом репозитория и sha256. Без него whisper
+# на тишине придумывает фразы («Слышите, что это…» в паузе голоса звонка —
+# тест АТС, 29.11) и сдвигает начало реплик.
+ARG VAD_URL=https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin
+ARG VAD_SHA256=2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
+RUN mkdir -p /usr/local/share/devuz-stt && curl -fsSL --retry 3 -o /usr/local/share/devuz-stt/vad.bin "$VAD_URL" \
+ && echo "$VAD_SHA256  /usr/local/share/devuz-stt/vad.bin" | sha256sum --strict -c - \
+ && chmod 644 /usr/local/share/devuz-stt/vad.bin
 COPY --from=build /b/bin/whisper-server /usr/local/bin/whisper-server
 COPY ffmpeg /usr/local/bin/ffmpeg
 COPY entry /usr/local/bin/devuz-stt

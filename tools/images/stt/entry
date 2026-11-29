@@ -7,8 +7,10 @@
 set -u
 : "${STT_MODEL:?нет STT_MODEL — модель не проверена}"
 rm -f /run/stt/stt.sock
+# --vad: распознаётся только речь (Silero VAD в образе) — на тишине whisper
+# не выдумывает фраз, время реплик остаётся временем записи.
 whisper-server --host 127.0.0.1 --port 8082 -m "$STT_MODEL" --convert --tmp-dir /tmp \
-    -t "${STT_THREADS:-4}" --inference-path /inference &
+    -t "${STT_THREADS:-4}" --inference-path /inference --vad -vm /usr/local/share/devuz-stt/vad.bin &
 umask 077
 socat UNIX-LISTEN:/run/stt/stt.sock,fork,mode=600 TCP:127.0.0.1:8082 &
 # Упала любая из двух — выходим, сторож поднимет обе.

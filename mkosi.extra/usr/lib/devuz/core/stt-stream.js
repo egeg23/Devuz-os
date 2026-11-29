@@ -51,9 +51,9 @@ function wav(pcm, rate) {
 
 // Фразы по громкости: окно 32 мс, порог — над тишиной последних ~3 с
 // (не ниже -70 дБ), речь — +9 дБ (вход) и +6,3 дБ (держится), тише -50 дБ —
-// не речь. Фраза кончилась — пауза дольше pause; длиннее maxS — режем.
+// не речь. Фраза кончилась — пауза дольше pause; длиннее maxS (10 с) — режем.
 class Segmenter {
-  constructor(rate, { pause = 0.5, maxS = 15, preroll = 0.3, minSpeech = 0.2 } = {}) {
+  constructor(rate, { pause = 0.5, maxS = 10, preroll = 0.3, minSpeech = 0.2 } = {}) {
     this.rate = rate; this.win = rate === 8000 ? 256 : 512;
     this.pauseW = Math.max(1, Math.round(pause * rate / this.win));
     this.maxN = maxS * rate; this.preN = Math.round(preroll * rate);
