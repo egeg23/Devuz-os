@@ -55,6 +55,10 @@ f=/tmp/fake; mkdir -p "$f/conf" "$f/snd"
 cp "$speech/ru8k.wav" "$f/snd/ru.wav"; cp "$speech/uz8k.wav" "$f/snd/uz.wav"
 printf 'TRUNK_HOST=127.0.0.1\nTRUNK_PORT=5070\nTRUNK_USER=box\nTRUNK_PASSWORD=%s\nTRUNK_NUMBER=998712000000\nTRUNK_INBOUND=101\n' "$tpw" >"$etc/trunk.conf"
 chmod 600 "$etc/trunk.conf"
+# Язык расшифровки — русский: тестовая whisper small на голосе телефона
+# (8 кГц) при auto принимает русскую фразу espeak за польскую (проверено в
+# Actions). На коробке основная модель — GigaAM, язык ей не нужен.
+printf 'RETENTION_DAYS=30\nSTT_LANGUAGE=ru\n' >"$etc/calls.conf"
 # «Оператор»: принимает регистрацию коробки (логин box) и звонки от неё,
 # сам регистрирует у коробки «телефоны» 101 и 102 и звонит от их имени.
 # Ответивший говорит русскую фразу сразу; звонящий ждёт 5 с и говорит узбекскую.
@@ -305,6 +309,7 @@ if grep -q 'RETENTION_DAYS=90' /run/devuz/pbx-calls/calls.env && grep -q 'STT_LA
    [ "$(systemctl show -P MainPID "$p")" = "$mpid" ] && systemctl -q is-active "$p"; then
     say "APPLY ok: новые настройки от «Офиса» (срок 90 дней, язык uz) применены без перезапуска АТС"
 else say "ERROR apply: $(cat /run/devuz/pbx-calls/calls.env 2>&1), PID $mpid → $(systemctl show -P MainPID "$p")"; journalctl -b -u devuz-pbx-apply --no-pager -o cat | tail; fail=1; fi
+for i in $(seq 60); do systemctl -q is-active devuz-pbx-apply.service || break; sleep 1; done
 cp "$etc/phones.conf" /tmp/phones.good
 printf '101 short\n' >"$etc/phones.conf"; date +%s%N >"$etc/apply"
 for i in $(seq 30); do [ -s /run/devuz/pbx/error ] && break; sleep 1; done
