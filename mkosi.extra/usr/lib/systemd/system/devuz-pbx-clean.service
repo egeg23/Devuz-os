@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Уборка записей звонков старше срока хранения (pbx-clean).
+[Unit]
+Description=DevUz: уборка записей звонков
+ConditionPathExists=/var/lib/devuz/calls
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/devuz/pbx-clean
+Nice=19
+IOSchedulingClass=idle

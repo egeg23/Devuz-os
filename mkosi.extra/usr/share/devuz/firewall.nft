@@ -11,6 +11,16 @@
 # Новый вход снаружи — строкой сюда и в тест (services-test), с причиной.
 destroy table inet devuz
 table inet devuz {
+    # АТС (devuz-svc-pbx): кому можно в SIP и голос. Наборы пусты, пока
+    # «Офис» не задал транк или телефоны; заполняет и очищает их pbx-setup
+    # при старте и остановке АТС: оператор — адреса его сервера
+    # (TRUNK_HOST) и TRUNK_ALLOW, телефоны — только частные сети, в которых
+    # стоит сама коробка. Голос оператора, который приходит на тот же адрес,
+    # куда шлёт голос коробка, проходит и без набора — как ответ (conntrack).
+    set pbx_trunk4 { type ipv4_addr; flags interval; auto-merge; }
+    set pbx_trunk6 { type ipv6_addr; flags interval; auto-merge; }
+    set pbx_lan4 { type ipv4_addr; flags interval; auto-merge; }
+    set pbx_lan6 { type ipv6_addr; flags interval; auto-merge; }
     chain input {
         type filter hook input priority filter; policy drop;
         iif "lo" accept
@@ -31,6 +41,16 @@ table inet devuz {
         # Канал поддержки (Tailscale): сам интерфейс и прямые соединения.
         # Кто и куда по нему ходит, решают правила сервера Headscale.
         iifname "tailscale0" accept
+        # АТС: SIP — 5060 (udp, tcp), голос (RTP) — 10000–10999 udp
+        # (rtp.conf из pbx-setup), только от адресов из наборов выше.
+        ip saddr @pbx_trunk4 udp dport { 5060, 10000-10999 } accept
+        ip saddr @pbx_trunk4 tcp dport 5060 accept
+        ip6 saddr @pbx_trunk6 udp dport { 5060, 10000-10999 } accept
+        ip6 saddr @pbx_trunk6 tcp dport 5060 accept
+        ip saddr @pbx_lan4 udp dport { 5060, 10000-10999 } accept
+        ip saddr @pbx_lan4 tcp dport 5060 accept
+        ip6 saddr @pbx_lan6 udp dport { 5060, 10000-10999 } accept
+        ip6 saddr @pbx_lan6 tcp dport 5060 accept
         udp dport 41641 accept
         limit rate 5/minute log prefix "DEVUZ-FW drop: " level info
     }

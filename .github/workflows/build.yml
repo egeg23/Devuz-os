@@ -130,6 +130,9 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends python3-numpy opus-tools >/dev/null
           python3 -I tests/stt-gigaam-test.py
 
+      - name: АТС — настройки «Офиса», разбор записей, уборка (секунды)
+        run: tests/pbx-test.sh
+
       - name: Установить mkosi v27.1
         uses: systemd/mkosi@ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b # v27.1
 
@@ -239,6 +242,10 @@ jobs:
           # PyPI (версия и sha256 закреплены) и наш сервер, тот же HTTP.
           sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-stt-gigaam:v1 tools/images/stt-gigaam
           sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-stt-gigaam:v1 docker://10.0.2.2:5001/devuz-stt-gigaam:v1
+          # АТС — Asterisk 22 из снимка архива Debian (в Debian 13 его нет) на
+          # закреплённой основе sid, версии закреплены (tools/images/pbx).
+          sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-pbx:22.10.1 tools/images/pbx
+          sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-pbx:22.10.1 docker://10.0.2.2:5001/devuz-pbx:22.10.1
           # Слои сборки (компилятор, исходники) на / раннера не нужны: там мало
           # места, а тесты обновления и отката идут позже.
           sudo podman system reset -f >/dev/null 2>&1 || sudo podman rmi -af
@@ -255,7 +262,8 @@ jobs:
                       "mirror.gcr.io/library/node@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da devuz-node:22" \
                       "ghcr.io/ggml-org/llama.cpp@sha256:e67d88af487390098c76d7982b1761484339fa147b7e41d3c64ae1318759f78b devuz-llama:server" \
                       "built devuz-whisper:v1.9.5" \
-                      "built devuz-stt-gigaam:v1"; do
+                      "built devuz-stt-gigaam:v1" \
+                      "built devuz-pbx:22.10.1"; do
             set -- $pair; src=$1; img=$2; repo=${img%%:*}
             # built — собран выше и уже лежит в реестре сборки.
             [ "$src" = built ] || skopeo copy --dest-tls-verify=false "docker://$src" "docker://10.0.2.2:5001/$img"
@@ -319,13 +327,17 @@ jobs:
           cat "$d/MANIFEST"
           # Фразы для теста речи — синтез espeak-ng: русская — голосовым OGG/Opus,
           # как приходит из Telegram, узбекская — WAV.
-          sudo apt-get install -y --no-install-recommends espeak-ng opus-tools >/dev/null
+          sudo apt-get install -y --no-install-recommends espeak-ng opus-tools sox >/dev/null
           espeak-ng --voices=uz | grep -qw uz || { echo "::error::в espeak-ng нет узбекского голоса"; exit 1; }
           sp="$WORK/test-models-tree/usr/share/devuz/test-models/speech"
           mkdir -p "$sp"
           espeak-ng -v ru -s 140 -w "$WORK/ru.wav" "Здравствуйте. Завтра в десять часов совещание по новому проекту."
           opusenc --quiet "$WORK/ru.wav" "$sp/ru.ogg"
           espeak-ng -v uz -s 130 -w "$sp/uz.wav" "Assalomu alaykum. Ertaga soat o'nda yig'ilish bo'ladi."
+          # Те же фразы голосом телефона (8 кГц) — для теста АТС: их «говорят»
+          # абоненты подставного оператора.
+          sox "$WORK/ru.wav" -r 8000 -c 1 -b 16 "$sp/ru8k.wav"
+          sox "$sp/uz.wav" -r 8000 -c 1 -b 16 "$sp/uz8k.wav"
           ls -la "$sp"
           # Только в MKOSI_DIRS (тестовая сборка и запуски); боевая сборка
           # перечисляет свои деревья явно — модели в ней нет.
@@ -785,6 +797,21 @@ jobs:
           pkill -f 'http.server 8088' || true
           exit $rc
 
+      - name: Тест АТС (Лайт пропускает, права, файрвол, звонки, записи, расшифровка, уборка)
+        if: env.SABOTAGE == 'none'
+        run: |
+          export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=4G --cpus=4 --runtime-size=12G"
+          export TEST_CRED=pbx EXPECT_VERSION="$DEVUZ_VERSION" LOG=pbx.log TEST_TITLE="Тест АТС" TEST_TIMEOUT=1500
+          rc=0; tests/boot-test.sh || rc=$?
+          for k in LITE_SKIP PBX_UP LEAST_PRIV FIREWALL_OPEN TRUNK_REGISTERED PHONES_REGISTERED CALL_INTERNAL CALL_IN CALL_OUT EVENTS \
+                   TRANSCRIPT TRANSCRIPT_IN EVENT_TRANSCRIPT CORE_NIGHT STATUS CLEAN APPLY APPLY_BAD_KEPT NO_SECRET_JOURNAL OFFICE_ONLY STOP_CLOSED; do
+            line=$(grep -m1 -o "DEVUZ-PBX-TEST $k .*" pbx.log || true)
+            echo "- ${line:-❌ нет DEVUZ-PBX-TEST $k}" >>"$GITHUB_STEP_SUMMARY"
+            [ -n "$line" ] || rc=1
+          done
+          grep -q 'DEVUZ-PBX-TEST OK' pbx.log || { echo "::error::тест АТС не прошёл"; rc=1; grep -E 'DEVUZ-PBX-TEST ERROR' pbx.log | head; }
+          exit $rc
+
       - name: Тест «Ядра» (токены, права, учёт, очередь, старение)
         if: env.SABOTAGE == 'none'
         run: |
@@ -965,6 +992,7 @@ jobs:
             ups.log
             stt.log
             stt-gigaam.log
+            pbx.log
             rollback.log
           if-no-files-found: warn
           retention-days: 7

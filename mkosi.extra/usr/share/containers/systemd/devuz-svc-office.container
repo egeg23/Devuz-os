@@ -31,6 +31,11 @@ Volume=/var/lib/devuz/office:/var/lib/devuz/office
 # читает (договор v4 в docs/plans/week-06.md). Отдельная папка — «Ядро» не
 # видит остальных данных «Офиса».
 Volume=/var/lib/devuz/stt-words:/var/lib/devuz/stt-words
+# АТС (договор v5): «Офис» пишет настройки (транк, телефоны, срок хранения
+# записей) в /etc/devuz/pbx и читает записи и расшифровки звонков — только
+# чтение; кроме него записи не видит ни одна служба.
+Volume=/etc/devuz/pbx:/etc/devuz/pbx
+Volume=/var/lib/devuz/calls:/var/lib/devuz/calls:ro
 # «Состояние коробки» (devuz-status) — только чтение.
 Volume=/run/devuz/status:/run/devuz/status:ro
 Environment=OFFICE_PORT=8100 CORE_SOCKET=/run/devuz/core/core.sock CORE_TOKEN_FILE=/etc/devuz/office/core-token OFFICE_DATA=/var/lib/devuz/office PGHOST=/run/devuz/postgres PGUSER=office PGDATABASE=office OFFICE_DB_PASSWORD_FILE=/etc/devuz/office/db-password
@@ -45,7 +50,8 @@ NoNewPrivileges=true
 PodmanArgs=--oom-score-adj=-500
 
 [Service]
-ExecStartPre=/usr/bin/mkdir -p /run/devuz/status
+ExecStartPre=/usr/bin/mkdir -p /run/devuz/status /etc/devuz/pbx /var/lib/devuz/calls
+ExecStartPre=/usr/bin/chmod 700 /etc/devuz/pbx /var/lib/devuz/calls
 ExecStartPre=/usr/lib/devuz/office-setup
 Slice=devuz-ui.slice
 TimeoutStartSec=600

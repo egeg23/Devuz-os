@@ -1,0 +1,348 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Тест АТС (только тестовый образ, режим devuz.test=pbx):
+#  1. на Лайт АТС не запускается, файрвол ничего не открывает;
+#  2. на Про АТС поднимается из подписанного образа в /usr: без прав ядра,
+#     без новых привилегий, корень только для чтения, AMI/HTTP закрыты;
+#     файрвол открыт только оператору и частной сети коробки;
+#  3. «оператор» — второй Asterisk из того же образа (127.0.0.1:5070):
+#     коробка регистрируется у него по логину и паролю, его «телефоны» 101 и
+#     102 — у коробки;
+#  4. звонок 101 → 102 (внутренний), входящий от «оператора» на 101 и
+#     исходящий 101 → городской номер: записи по ролям, call.json, события;
+#  5. расшифровка через «Ядро» (тестовая модель whisper small): голоса
+#     отдельно — у звонящего узбекская фраза, у ответившего русская;
+#  6. box.json (поле pbx), уборка старше срока, новые настройки от «Офиса»
+#     (apply): верные — без перезапуска, с ошибкой — АТС на прежних, ошибка
+#     видна «Офису»; убрали настройки — АТС остановлена, файрвол закрыт;
+#  7. паролей нет в журнале; записи видит только «Офис».
+# Потом — обычная самопроверка.
+set -u
+export LC_ALL=C.UTF-8
+say() { echo "DEVUZ-PBX-TEST $*"; }
+fail=0
+etc=/etc/devuz/pbx calls=/var/lib/devuz/calls
+p=devuz-svc-pbx.service c=devuz-svc-pbx-calls.service
+img=ghcr.io/egeg23/devuz-pbx:22.10.1
+speech=/usr/share/devuz/test-models/speech
+sets() { for s in pbx_trunk4 pbx_lan4 pbx_trunk6 pbx_lan6; do nft list set inet devuz "$s" 2>/dev/null | sed -n 's/.*elements = { \(.*\) }.*/\1/p'; done | tr '\n' ' '; }
+ast() { podman exec devuz-pbx asterisk -rx "$1" 2>/dev/null; }
+fast() { podman exec fake asterisk -rx "$1" 2>/dev/null; }
+# Пароли — случайные на каждый прогон (в журнал не печатаем).
+rnd() { head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+pw101="P101-$(rnd)" pw102="P102-$(rnd)" tpw="T-$(rnd)"
+
+# 1. Лайт.
+mkdir -p "$etc"; chmod 700 "$etc"
+printf '101 %s Operator One\n102 %s\n' "$pw101" "$pw102" >"$etc/phones.conf"; chmod 600 "$etc/phones.conf"
+systemctl start "$p" 2>/dev/null
+if [ "$(systemctl is-active "$p")" != active ] && journalctl -b -u "$p" --no-pager -o cat | grep -q 'только на Про' && [ -z "$(sets | tr -d ' ')" ]; then
+    say "LITE_SKIP ok: на Лайт АТС не запускается, файрвол ничего не открыл"
+else
+    say "ERROR на Лайт: АТС $(systemctl is-active "$p"), наборы файрвола «$(sets)»"; fail=1
+fi
+
+# 2–3. Про: «оператор», настройки, запуск.
+echo pro >/etc/devuz/box-class; systemctl restart devuz-box-class.service
+# Распознавание: тестовая модель whisper small за «Ядром» (задача stt тестовой таблицы).
+mkdir -p /var/lib/devuz/models
+cp -a /usr/share/devuz/test-models/whisper-small-q5 /var/lib/devuz/models/
+echo whisper-small-q5 >/etc/devuz/stt-model
+systemctl reset-failed devuz-stt-verify.service devuz-svc-stt.service 2>/dev/null
+systemctl start devuz-svc-stt.service || { say "ERROR служба речи не поднялась"; fail=1; }
+
+f=/tmp/fake; mkdir -p "$f/conf" "$f/snd"
+cp "$speech/ru8k.wav" "$f/snd/ru.wav"; cp "$speech/uz8k.wav" "$f/snd/uz.wav"
+printf 'TRUNK_HOST=127.0.0.1\nTRUNK_PORT=5070\nTRUNK_USER=box\nTRUNK_PASSWORD=%s\nTRUNK_NUMBER=998712000000\nTRUNK_INBOUND=101\n' "$tpw" >"$etc/trunk.conf"
+chmod 600 "$etc/trunk.conf"
+# Язык расшифровки — русский: тестовая whisper small на голосе телефона
+# (8 кГц) при auto принимает русскую фразу espeak за польскую (проверено в
+# Actions). На коробке основная модель — GigaAM, язык ей не нужен.
+printf 'RETENTION_DAYS=30\nSTT_LANGUAGE=ru\n' >"$etc/calls.conf"
+# «Оператор»: принимает регистрацию коробки (логин box) и звонки от неё,
+# сам регистрирует у коробки «телефоны» 101 и 102 и звонит от их имени.
+# Ответивший говорит русскую фразу сразу; звонящий ждёт 5 с и говорит узбекскую.
+cat >"$f/conf/asterisk.conf" <<'EOF'
+[directories]
+astetcdir => /etc/asterisk
+astmoddir => /usr/lib/x86_64-linux-gnu/asterisk/modules
+astvarlibdir => /var/lib/asterisk
+astdbdir => /tmp
+astdatadir => /usr/share/asterisk
+astspooldir => /tmp
+astrundir => /run/asterisk
+astlogdir => /tmp
+[options]
+documentation_language = en_US
+transmit_silence = yes
+EOF
+printf '[general]\n[logfiles]\nconsole => warning,error\n' >"$f/conf/logger.conf"
+for x in features acl udptl pjproject ccss stasis musiconhold geolocation; do : >"$f/conf/$x.conf"; done
+printf '[general]\nenabled = no\n' | tee "$f/conf/manager.conf" >"$f/conf/http.conf"
+printf '[general]\nenable = no\n' >"$f/conf/cdr.conf"
+printf '[general]\nrtpstart = 11000\nrtpend = 11999\n' >"$f/conf/rtp.conf"
+cat >"$f/conf/pjsip.conf" <<EOF
+[global]
+type = global
+endpoint_identifier_order = username,ip
+[t]
+type = transport
+protocol = udp
+bind = 127.0.0.1:5070
+[box]
+type = auth
+auth_type = userpass
+username = box
+password = $tpw
+[box]
+type = aor
+max_contacts = 1
+remove_existing = yes
+[box]
+type = endpoint
+context = fake-in
+disallow = all
+allow = alaw
+auth = box
+aors = box
+direct_media = no
+[boxip]
+type = endpoint
+context = fake-in
+disallow = all
+allow = alaw
+direct_media = no
+[boxip]
+type = identify
+endpoint = boxip
+match = 127.0.0.1
+EOF
+for n in 101 102; do
+    pw=$pw101; [ "$n" = 102 ] && pw=$pw102
+    cat >>"$f/conf/pjsip.conf" <<EOF
+[ph$n]
+type = registration
+transport = t
+server_uri = sip:127.0.0.1:5060
+client_uri = sip:$n@127.0.0.1:5060
+contact_user = $n
+outbound_auth = ph$n-auth
+retry_interval = 5
+expiration = 120
+[ph$n-auth]
+type = auth
+auth_type = userpass
+username = $n
+password = $pw
+[ph$n]
+type = aor
+contact = sip:127.0.0.1:5060
+[ph$n]
+type = endpoint
+context = fake-in
+disallow = all
+allow = alaw
+outbound_auth = ph$n-auth
+aors = ph$n
+from_user = $n
+direct_media = no
+EOF
+done
+cat >"$f/conf/extensions.conf" <<'EOF'
+[general]
+static = yes
+[fake-in]
+exten => _X.,1,Answer()
+ same => n,Wait(0.5)
+ same => n,Playback(/snd/ru)
+ same => n,Wait(12)
+ same => n,Hangup()
+[fake-out]
+exten => talk,1,Wait(5)
+ same => n,Playback(/snd/uz)
+ same => n,Wait(1)
+ same => n,Hangup()
+[fake-dial]
+exten => _X.,1,Set(CALLERID(all)=998901112233 <998901112233>)
+ same => n,Dial(PJSIP/${EXTEN}@box,60)
+EOF
+
+t0=$(date +%s)
+systemctl reset-failed "$p" "$c" 2>/dev/null
+if systemctl start "$p"; then
+    say "PBX_UP ok: АТС поднялась за $(( $(date +%s) - t0 )) с, разбор записей — $(systemctl is-active "$c")"
+else
+    say "ERROR АТС не поднялась:"; journalctl -b -u "$p" --no-pager -n 60; fail=1
+fi
+# Модули «оператору» — те же, что у коробки, плюс originate из консоли.
+{ cat /run/devuz/pbx/conf/modules.conf; echo 'load => res_clioriginate.so'; } >"$f/conf/modules.conf"
+podman run -d --name fake --network host --read-only --cap-drop all --security-opt no-new-privileges \
+    -v "$f/conf:/etc/asterisk:ro" -v "$f/snd:/snd:ro" "$img" >/dev/null 2>/tmp/fake.err || { say "ERROR «оператор» не запустился: $(cat /tmp/fake.err)"; fail=1; }
+
+caps=$(podman inspect devuz-pbx --format '{{.EffectiveCaps}}' 2>&1)
+ro=$(podman inspect devuz-pbx --format '{{.HostConfig.ReadonlyRootfs}}' 2>&1)
+nnp=$(podman inspect devuz-pbx --format '{{.HostConfig.SecurityOpt}}' 2>&1)
+pid=$(podman inspect devuz-pbx --format '{{.State.Pid}}' 2>/dev/null)
+capeff=$(sed -n 's/^CapEff:\s*//p' "/proc/$pid/status" 2>/dev/null)
+nn=$(sed -n 's/^NoNewPrivs:\s*//p' "/proc/$pid/status" 2>/dev/null)
+ports=$(ss -Hlntup 2>/dev/null | grep -F '"asterisk"' | awk '{print $1":"$5}' | sort -u | tr '\n' ' ')
+if [ "$capeff" = 0000000000000000 ] && [ "$nn" = 1 ] && [ "$ro" = true ] && [[ "$ports" != *5038* ]] && [[ "$ports" != *8088* ]]; then
+    say "LEAST_PRIV ok: прав ядра нет (CapEff $capeff, $caps), NoNewPrivs, корень только для чтения; слушает: $ports"
+else
+    say "ERROR права АТС: CapEff «$capeff», NoNewPrivs «$nn», только чтение «$ro» ($nnp), порты «$ports»"; fail=1
+fi
+fw=$(sets)
+if [[ "$fw" == *127.0.0.1* ]] && [[ "$fw" == *10.0.2.0/24* ]]; then
+    say "FIREWALL_OPEN ok: открыто только оператору и частной сети коробки: $fw"
+else
+    say "ERROR наборы файрвола: «$fw»"; fail=1
+fi
+
+# Регистрация: коробка у «оператора», «телефоны» у коробки.
+reg=0
+for i in $(seq 60); do
+    ast 'pjsip show registrations' | grep -q ' Registered' && ast 'pjsip show contacts' | grep -q '101/sip:101@' &&
+        ast 'pjsip show contacts' | grep -q '102/sip:102@' && { reg=1; break; }
+    sleep 2
+done
+if [ "$reg" = 1 ]; then
+    say "TRUNK_REGISTERED ok: коробка зарегистрирована у оператора по логину и паролю"
+    say "PHONES_REGISTERED ok: телефоны 101 и 102 зарегистрированы у коробки"
+else
+    say "ERROR регистрация: $(ast 'pjsip show registrations' | grep devuz) / $(ast 'pjsip show contacts' | grep Contact: | tr '\n' ' ')"
+    podman logs --tail 30 fake 2>&1 | grep -v xmldoc; journalctl -b -u "$p" --no-pager -o cat -n 30; fail=1
+fi
+
+# 4. Звонки.
+wait_call() { # направление → путь папки звонка
+    local d j
+    for i in $(seq 90); do
+        for j in "$calls"/*/*/call.json; do
+            [ -f "$j" ] || continue
+            d=$(dirname "$j")
+            grep -q "\"direction\": \"$1\"" "$j" && { echo "$d"; return 0; }
+        done
+        sleep 1
+    done
+    return 1
+}
+wait_tr() { # папка → ready|failed|timeout
+    for i in $(seq 600); do
+        s=$(sed -n 's/.*"transcript": "\([a-z]*\)".*/\1/p' "$1/call.json")
+        case "$s" in ready|failed|none) echo "$s"; return ;; esac
+        sleep 1
+    done
+    echo timeout
+}
+fast 'channel originate PJSIP/102@ph101 extension talk@fake-out' >/dev/null
+if d1=$(wait_call internal) && j=$d1/call.json && grep -q '"from": "101"' "$j" && grep -q '"to": "102"' "$j" &&
+   grep -q '"status": "answered"' "$j" && [ -s "$d1/caller.ogg" ] && [ -s "$d1/callee.ogg" ] && [ -s "$d1/call.ogg" ] &&
+   [ "$(stat -c '%a %U' "$calls" "$d1" "$j" "$d1/caller.ogg" | tr '\n' ' ')" = "700 root 700 root 600 root 600 root " ]; then
+    say "CALL_INTERNAL ok: 101 → 102 записан: caller.ogg, callee.ogg, call.ogg, $(sed -n 's/.*"duration_s": \([0-9]*\).*/\1/p' "$j") с; папки 0700, файлы 0600"
+else
+    say "ERROR внутренний звонок: $(ls -la "${d1:-/nonexistent}" 2>&1 | tr '\n' ' ') $(cat "${j:-/dev/null}" 2>&1 | tr -d '\n')"
+    journalctl -b -u "$p" -u "$c" --no-pager -o cat -n 40; fail=1
+fi
+fast 'channel originate Local/998712000000@fake-dial extension talk@fake-out' >/dev/null
+if d2=$(wait_call in) && j=$d2/call.json && grep -q '"from": "998901112233"' "$j" && grep -q '"to": "998712000000"' "$j" &&
+   grep -q '"status": "answered"' "$j" && [ -s "$d2/client.ogg" ] && [ -s "$d2/operator.ogg" ]; then
+    say "CALL_IN ok: входящий от оператора (998901112233) принят на 101, записи client.ogg и operator.ogg"
+else
+    say "ERROR входящий: $(ls "${d2:-/nonexistent}" 2>&1 | tr '\n' ' ') $(cat "${j:-/dev/null}" 2>&1 | tr -d '\n')"; fail=1
+fi
+fast 'channel originate PJSIP/998901112233@ph101 extension talk@fake-out' >/dev/null
+if d3=$(wait_call out) && j=$d3/call.json && grep -q '"to": "998901112233"' "$j" && grep -q '"ext": "101"' "$j" &&
+   grep -q '"status": "answered"' "$j" && [ -s "$d3/client.ogg" ] && [ -s "$d3/operator.ogg" ]; then
+    say "CALL_OUT ok: исходящий 101 → 998901112233 через оператора записан"
+else
+    say "ERROR исходящий: $(ls "${d3:-/nonexistent}" 2>&1 | tr '\n' ' ') $(cat "${j:-/dev/null}" 2>&1 | tr -d '\n')"; fail=1
+fi
+ev=$(cat "$calls"/events/*.jsonl 2>/dev/null)
+if [ "$(grep -c '"event":"call"' <<<"$ev")" -ge 3 ]; then say "EVENTS ok: события «call» для «Офиса»: $(grep -c '"event":"call"' <<<"$ev")"
+else say "ERROR события: $ev"; fail=1; fi
+
+# 5. Расшифровка.
+t0=$(date +%s)
+st=$(wait_tr "${d1:-/nonexistent}")
+tj=${d1:-/nonexistent}/transcript.json
+spk() { podman run --rm --network none -v "$1:/t.json:ro" --entrypoint jq "$img" -r "$2" /t.json 2>/dev/null; }
+if [ "$st" = ready ]; then
+    callee=$(spk "$tj" '.speakers.callee.text'); caller=$(spk "$tj" '.speakers.caller.text')
+    first=$(spk "$tj" '.replies[0].speaker'); who=$(spk "$tj" '[.replies[].speaker]|unique|join(",")')
+    if printf '%s' "$callee" | grep -qiE 'завтр|совещ|проект|десят|здравств' && [ -n "$caller" ] && ! printf '%s' "$caller" | grep -qiE 'совещ|проект|здравств' &&
+       [ "$first" = callee ] && [ "$who" = callee,caller ]; then
+        say "TRANSCRIPT ok: за $(( $(date +%s) - t0 )) с; ответивший (русский): «${callee:0:80}»; звонящий (узбекский): «${caller:0:60}»; реплики по времени, первым — ответивший"
+    else
+        say "ERROR расшифровка: ответивший «$callee», звонящий «$caller», первый «$first», голоса «$who»"; fail=1
+    fi
+else
+    say "ERROR расшифровка внутреннего звонка: $st"; journalctl -b -u "$c" --no-pager -o cat -n 30; fail=1
+fi
+st=$(wait_tr "${d2:-/nonexistent}")
+op=$(spk "${d2:-/x}/transcript.json" '.speakers.operator.text')
+if [ "$st" = ready ] && printf '%s' "$op" | grep -qiE 'завтр|совещ|проект|десят|здравств'; then
+    say "TRANSCRIPT_IN ok: входящий — оператор: «${op:0:80}»"
+else
+    say "ERROR расшифровка входящего: $st, оператор «$op»"; fail=1
+fi
+if grep -q '"event":"transcript".*"status":"ready"' "$calls"/events/*.jsonl; then say "EVENT_TRANSCRIPT ok: событие «transcript» — ready"
+else say "ERROR нет события transcript"; fail=1; fi
+u=$(grep -h '"app":"pbx"' /var/lib/devuz/core/usage-*.jsonl 2>/dev/null | tail -n1)
+if [ -n "$u" ] && [[ "$u" == *'"prio":"night"'* ]]; then say "CORE_NIGHT ok: расшифровка шла через «Ядро» токеном pbx с приоритетом night"
+else say "ERROR учёт «Ядра» по pbx: «$u»"; fail=1; fi
+
+# 6. box.json, уборка, настройки от «Офиса».
+systemctl start devuz-status.service
+bj=$(grep -o '"pbx":{[^}]*}' /run/devuz/status/box.json)
+if [[ "$bj" == *'"state":"active"'* ]] && [[ "$bj" == *'"trunk":"registered"'* ]] && [[ "$bj" =~ \"calls_24h\":([3-9]|[1-9][0-9]) ]]; then
+    say "STATUS ok: box.json $bj"
+else say "ERROR box.json: $bj"; fail=1; fi
+mkdir -p "$calls/2020-01-01/x"; : >"$calls/events/2020-01-01.jsonl"
+systemctl start devuz-pbx-clean.service
+if [ ! -e "$calls/2020-01-01" ] && [ ! -e "$calls/events/2020-01-01.jsonl" ] && [ -d "${d1:-/nonexistent}" ]; then
+    say "CLEAN ok: записи старше 30 дней удалены, сегодняшние на месте ($(journalctl -b -u devuz-pbx-clean --no-pager -o cat | tail -n1))"
+else say "ERROR уборка"; fail=1; fi
+mpid=$(systemctl show -P MainPID "$p")
+printf 'RETENTION_DAYS=90\nSTT_LANGUAGE=uz\n' >"$etc/calls.conf"; date +%s%N >"$etc/apply"
+for i in $(seq 30); do grep -q 'RETENTION_DAYS=90' /run/devuz/pbx-calls/calls.env 2>/dev/null && break; sleep 1; done
+if grep -q 'RETENTION_DAYS=90' /run/devuz/pbx-calls/calls.env && grep -q 'STT_LANGUAGE=uz' /run/devuz/pbx-calls/calls.env &&
+   [ "$(systemctl show -P MainPID "$p")" = "$mpid" ] && systemctl -q is-active "$p"; then
+    say "APPLY ok: новые настройки от «Офиса» (срок 90 дней, язык uz) применены без перезапуска АТС"
+else say "ERROR apply: $(cat /run/devuz/pbx-calls/calls.env 2>&1), PID $mpid → $(systemctl show -P MainPID "$p")"; journalctl -b -u devuz-pbx-apply --no-pager -o cat | tail; fail=1; fi
+for i in $(seq 60); do systemctl -q is-active devuz-pbx-apply.service || break; sleep 1; done
+cp "$etc/phones.conf" /tmp/phones.good
+printf '101 short\n' >"$etc/phones.conf"; date +%s%N >"$etc/apply"
+for i in $(seq 30); do [ -s /run/devuz/pbx/error ] && break; sleep 1; done
+systemctl start devuz-status.service
+if [ -s /run/devuz/pbx/error ] && systemctl -q is-active "$p" && grep -q '"error":"phones.conf' /run/devuz/status/box.json &&
+   ast 'pjsip show contacts' | grep -q '102/sip:102@'; then
+    say "APPLY_BAD_KEPT ok: настройки с ошибкой не применены, АТС на прежних, «Офис» видит: «$(cat /run/devuz/pbx/error)»"
+else say "ERROR плохие настройки: $(cat /run/devuz/pbx/error 2>&1), АТС $(systemctl is-active "$p")"; fail=1; fi
+mv /tmp/phones.good "$etc/phones.conf"; chmod 600 "$etc/phones.conf"
+
+# 7. Секреты и доступ.
+if journalctl -b --no-pager -o cat | grep -qF -e "$pw101" -e "$pw102" -e "$tpw"; then
+    say "ERROR пароль в журнале"; fail=1
+else say "NO_SECRET_JOURNAL ok: паролей транка и телефонов в журнале нет"; fi
+if podman inspect devuz-core --format '{{range .Mounts}}{{.Source}} {{end}}' | grep -q /var/lib/devuz/calls ||
+   podman inspect devuz-stt --format '{{range .Mounts}}{{.Source}} {{end}}' | grep -q /var/lib/devuz/calls ||
+   grep -q '/var/lib/devuz/calls' /usr/share/containers/systemd/devuz-svc-core.container; then
+    say "ERROR записи видны не только «Офису»"; fail=1
+elif grep -q '^Volume=/var/lib/devuz/calls:/var/lib/devuz/calls:ro' /usr/share/containers/systemd/devuz-svc-office.container; then
+    say "OFFICE_ONLY ok: папка записей 0700 root, в контейнер «Офиса» — только чтение, «Ядро» и речь её не видят"
+else say "ERROR «Офису» записи не смонтированы"; fail=1; fi
+
+# Убрали настройки — АТС остановлена, файрвол закрыт.
+rm -f "$etc/trunk.conf" "$etc/phones.conf"; date +%s%N >"$etc/apply"
+for i in $(seq 30); do systemctl -q is-active "$p" || break; sleep 1; done
+if ! systemctl -q is-active "$p" && [ -z "$(sets | tr -d ' ')" ]; then
+    say "STOP_CLOSED ok: настроек нет — АТС остановлена, SIP и голос файрволом закрыты"
+else say "ERROR после удаления настроек: АТС $(systemctl is-active "$p"), наборы «$(sets)»"; fail=1; fi
+
+podman rm -f fake >/dev/null 2>&1
+systemctl stop devuz-svc-stt.service "$c" 2>/dev/null
+rm -f /etc/devuz/box-class /etc/devuz/stt-model "$etc/calls.conf" "$etc/apply"; rm -rf /var/lib/devuz/models/whisper-small-q5
+systemctl restart devuz-box-class.service
+systemctl reset-failed "$p" "$c" devuz-svc-stt.service devuz-stt-verify.service 'devuz-alert@*' 2>/dev/null
+if [ "$fail" -eq 0 ]; then say OK; else say FAIL; fi
+systemctl start --no-block devuz-selftest.service

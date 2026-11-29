@@ -13,6 +13,9 @@ enable fstrim.timer
 enable devuz-backup.timer
 # «Состояние коробки» для «Офиса» раз в минуту.
 enable devuz-status.timer
+# АТС (Про и старше): уборка записей звонков и новые настройки от «Офиса».
+enable devuz-pbx-clean.timer
+enable devuz-pbx-apply.path
 enable devuz-box-class.service
 # ИБП: своя служба devuz-ups (NUT с настройками в /run). Юниты пакета NUT
 # выключены: без ИБП они падали бы при каждой загрузке.

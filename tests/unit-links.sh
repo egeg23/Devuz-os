@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 dir=mkosi.extra/usr/lib/systemd/system
 fail=0
-for u in "$dir"/devuz-*.service "$dir"/devuz-*.timer; do
+for u in "$dir"/devuz-*.service "$dir"/devuz-*.timer "$dir"/devuz-*.path; do
     [ -f "$u" ] || continue
     name=$(basename "$u")
     case "$name" in *@.*) continue ;; esac

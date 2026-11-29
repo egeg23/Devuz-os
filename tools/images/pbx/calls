@@ -1,0 +1,175 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Разбор записей звонков (служба devuz-svc-pbx-calls, без сети).
+#  1. Итог звонка от АТС (<spool>/<id>.json, пишет devuz-call-end) и записи
+#     (<id>-mix.ogg, <id>-rx.ogg, <id>-tx.ogg) переносит в
+#     <calls>/<ГГГГ-ММ-ДД>/<id>/: call.json, call.ogg (оба голоса — слушать),
+#     и по файлу на каждого: client.ogg и operator.ogg (внешний звонок) или
+#     caller.ogg и callee.ogg (внутренний). Дата папки — по часам коробки.
+#     Не ответили — записей нет, только call.json.
+#  2. Событие для «Офиса» — строка в <calls>/events/<ГГГГ-ММ-ДД>.jsonl.
+#  3. Расшифровка — по очереди, по одной записи за раз, через «Ядро»
+#     (задача stt, приоритет night — живые задачи «Офиса» идут раньше):
+#     каждый голос отдельно, потом реплики вместе по времени в
+#     transcript.json. «Ядро» занято или лежит — повтор позже (до 8 раз,
+#     пауза растёт до часа), потом transcript: "failed".
+# Договор с «Офисом» (формат файлов и событий) — v5 в docs/plans/week-06.md.
+# Текст разговоров в журнал не пишем — только номера звонков и числа.
+set -u
+export LC_ALL=C.UTF-8
+spool=${CALLS_SPOOL:-/var/spool/devuz-pbx}
+calls=${CALLS_DIR:-/var/lib/devuz/calls}
+sock=${CORE_SOCKET:-/run/devuz/core/core.sock}
+tokf=${CORE_TOKEN_FILE:-/etc/devuz/pbx-calls/core-token}
+envf=${CALLS_ENV:-/run/devuz/pbx/calls.env}
+settle=${CALLS_SETTLE:-5}
+max_tries=8
+umask 077
+say() { echo "DEVUZ-CALLS $*"; }
+mkdir -p "$spool/stt" "$calls/events"
+lang=auto
+if [ -r "$envf" ]; then
+    l=$(sed -n 's/^STT_LANGUAGE=\(auto\|ru\|uz\|en\)$/\1/p' "$envf" | head -n1); lang=${l:-auto}
+fi
+
+roles() { # направление → «роль rx» «роль tx»
+    case "$1" in
+        in) echo "client operator" ;;
+        out) echo "operator client" ;;
+        *) echo "caller callee" ;;
+    esac
+}
+event() { # день json
+    printf '%s\n' "$2" >>"$calls/events/$1.jsonl"
+}
+iso() { date -d "@$1" +%Y-%m-%dT%H:%M:%S%:z; }
+
+take_call() { # итог.json
+    local m=$1 id dir from to ext start end talk status day dest rr rt answered tr files
+    id=$(jq -r '.id // ""' "$m" 2>/dev/null)
+    [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || { say "ERROR испорченный итог $(basename "$m") — убран"; rm -f "$m"; return; }
+    # Разделитель — 0x1f, не табуляция: read склеивает подряд идущие пробельные
+    # разделители, и пустое поле (ext у входящего) сдвинуло бы остальные.
+    IFS=$'\x1f' read -r dir from to ext start end talk status < <(jq -r '[.direction,.from,.to,.ext,(.start|tostring),(.end|tostring),(.talk_s|tostring),.status]|map(tostring)|join("\u001f")' "$m")
+    [[ "$start" =~ ^[0-9]+$ ]] || start=$(date +%s)
+    [[ "$end" =~ ^[0-9]+$ ]] || end=$start
+    [[ "$talk" =~ ^[0-9]+$ ]] || talk=0
+    day=$(date -d "@$start" +%F)
+    dest="$calls/$day/$id"
+    mkdir -p "$dest"; chmod 700 "$calls/$day"
+    read -r rr rt <<<"$(roles "$dir")"
+    answered=0
+    [ "$status" = ANSWER ] && [ "$talk" -gt 0 ] && answered=1
+    files="{}"
+    for k in mix:call rx:$rr tx:$rt; do
+        local src="$spool/$id-${k%%:*}.opus" name=${k#*:}
+        if [ "$answered" = 1 ] && [ -s "$src" ]; then
+            mv -f "$src" "$dest/$name.ogg"; chmod 600 "$dest/$name.ogg"
+            files=$(jq -c --arg k "$name" --arg f "$name.ogg" '.[$k]=$f' <<<"$files")
+        else
+            rm -f "$src"
+        fi
+    done
+    tr=none
+    [ "$answered" = 1 ] && [ -f "$dest/$rr.ogg" -o -f "$dest/$rt.ogg" ] && tr=pending
+    jq -n --arg id "$id" --arg dir "$dir" --arg from "$from" --arg to "$to" --arg ext "$ext" \
+        --arg start "$(iso "$start")" --arg end "$(iso "$end")" --argjson talk "$talk" --arg status "$status" \
+        --argjson answered "$answered" --argjson files "$files" --arg tr "$tr" --arg rr "$rr" --arg rt "$rt" '
+        {id:$id, direction:$dir, from:$from, to:$to, ext:$ext, start:$start, end:$end,
+         duration_s:$talk, status:(if $answered==1 then "answered" elif $status=="BUSY" then "busy" elif ($status|test("^(CHANUNAVAIL|CONGESTION)$")) then "failed" else "missed" end),
+         dial_status:$status, speakers:[$rr,$rt], files:$files, transcript:$tr}' >"$dest/call.json.new"
+    mv "$dest/call.json.new" "$dest/call.json"
+    [ "$tr" = pending ] && printf '%s/%s 0 0\n' "$day" "$id" >"$spool/stt/$id"
+    event "$day" "$(jq -c '{event:"call", id, date:($d), path:($p), direction, status, duration_s, transcript, at:$now}' \
+        --arg d "$day" --arg p "$day/$id" --arg now "$(iso "$(date +%s)")" "$dest/call.json")"
+    rm -f "$m"
+    say "звонок $id: $dir, $(jq -r .status "$dest/call.json"), ${talk} с, расшифровка — $tr"
+}
+
+stt_one() { # файл выход → код HTTP
+    curl -s -m 3600 --unix-socket "$sock" -o "$2" -w '%{http_code}' \
+        -H "authorization: Bearer $tok" -H 'x-devuz-priority: night' \
+        --data-binary "@$1" "http://core/v1/audio/transcriptions?model=stt&language=$lang" 2>/dev/null || true
+}
+
+transcribe() { # файл очереди
+    local q=$1 rel tries next now dest id roles r code out ok=1 retry=0 t0
+    read -r rel tries next <"$q" || { rm -f "$q"; return; }
+    now=$(date +%s)
+    [ "${next:-0}" -le "$now" ] || return 1
+    dest="$calls/$rel"; id=${rel#*/}
+    [ -f "$dest/call.json" ] || { rm -f "$q"; return 0; }
+    tok=$(cat "$tokf" 2>/dev/null) || tok=""
+    t0=$now
+    mapfile -t roles < <(jq -r '.speakers[]' "$dest/call.json")
+    for r in "${roles[@]}"; do
+        out="$dest/.$r.stt.json"
+        if [ ! -s "$dest/$r.ogg" ]; then printf '{"text":"","segments":[]}' >"$out"; continue; fi
+        code=$(stt_one "$dest/$r.ogg" "$out.new"); code=${code:-000}
+        case "$code" in
+            200) mv "$out.new" "$out" ;;
+            # 401 — токен ещё не заведён (АТС стартует после разбора записей).
+            401|429|500|502|503|504|000) retry=1; rm -f "$out.new"; break ;;
+            *) say "ERROR звонок $id: «Ядро» ответило $code на запись «$r»"; ok=0; rm -f "$out.new"; break ;;
+        esac
+    done
+    if [ "$retry" = 1 ]; then
+        tries=$(( ${tries:-0} + 1 ))
+        if [ "$tries" -lt "$max_tries" ]; then
+            local pause=$(( 60 << (tries - 1) )); [ "$pause" -le 3600 ] || pause=3600
+            printf '%s %s %s\n' "$rel" "$tries" "$(( now + pause ))" >"$q"
+            say "звонок $id: «Ядро» занято ($code), повтор через ${pause} с (попытка $tries)"
+            return 1
+        fi
+        ok=0
+    fi
+    if [ "$ok" = 1 ]; then
+        jq -n --arg id "$id" --arg at "$(iso "$(date +%s)")" --arg lang "$lang" \
+            --arg r1 "${roles[0]}" --slurpfile a "$dest/.${roles[0]}.stt.json" \
+            --arg r2 "${roles[1]}" --slurpfile b "$dest/.${roles[1]}.stt.json" '
+            def who($r; $x): {text: (($x.text // "") | gsub("^\\s+|\\s+$"; "")), language: $x.language,
+                              model: $x.model, detected: $x.detected, duration: $x.duration};
+            def segs($r; $x): ($x.segments // []) | map({speaker: $r, start: (.start // 0), end: (.end // 0),
+                              text: ((.text // "") | gsub("^\\s+|\\s+$"; ""))}) | map(select(.text != ""));
+            {id: $id, created: $at, language_asked: $lang,
+             speakers: {($r1): who($r1; $a[0]), ($r2): who($r2; $b[0])},
+             replies: ((segs($r1; $a[0]) + segs($r2; $b[0])) | sort_by(.start, .end))}' >"$dest/transcript.json.new" &&
+            mv "$dest/transcript.json.new" "$dest/transcript.json" || ok=0
+    fi
+    rm -f "$dest"/.*.stt.json "$dest"/.*.stt.json.new
+    local st=ready; [ "$ok" = 1 ] || st=failed
+    jq --arg s "$st" '.transcript=$s' "$dest/call.json" >"$dest/call.json.new" && mv "$dest/call.json.new" "$dest/call.json"
+    event "${rel%%/*}" "$(jq -nc --arg id "$id" --arg d "${rel%%/*}" --arg p "$rel" --arg s "$st" --arg now "$(iso "$(date +%s)")" \
+        '{event:"transcript", id:$id, date:$d, path:$p, status:$s, at:$now}')"
+    rm -f "$q"
+    if [ "$st" = ready ]; then
+        say "звонок $id: расшифровка готова за $(( $(date +%s) - t0 )) с, реплик $(jq '.replies|length' "$dest/transcript.json")"
+    else
+        say "ERROR звонок $id: расшифровка не удалась"
+    fi
+    return 0
+}
+
+pass() {
+    local now m f q
+    now=$(date +%s)
+    for m in "$spool"/*.json; do
+        [ -f "$m" ] || continue
+        [ $(( now - $(stat -c %Y "$m") )) -ge "$settle" ] || continue
+        take_call "$m"
+    done
+    # Записи без итога старше суток (АТС упала посреди звонка) — убрать.
+    find "$spool" -maxdepth 1 -name "*.opus" -mmin +1440 -delete 2>/dev/null
+    for q in "$spool"/stt/*; do
+        [ -f "$q" ] || continue
+        transcribe "$q" && break   # одна запись за проход: новые звонки не ждут
+    done
+}
+
+say "разбор записей: $spool → $calls, язык расшифровки — $lang"
+if [ "${CALLS_ONCE:-}" = 1 ]; then pass; exit 0; fi
+trap 'exit 0' TERM INT
+while :; do
+    pass
+    sleep 3 & wait $!
+done

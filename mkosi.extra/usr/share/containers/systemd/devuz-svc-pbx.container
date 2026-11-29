@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# АТС коробки: Asterisk 22 (наш подписанный образ, tools/images/pbx).
+# Только на Про и старше (pbx-allowed). Включается, когда «Офис» положил
+# в /etc/devuz/pbx транк оператора (trunk.conf) или внутренние номера
+# (phones.conf); формат — договор v5 в docs/plans/week-06.md.
+# Настройки Asterisk собирает pbx-setup в /run/devuz/pbx/conf (0700; пароли —
+# только там и в /etc/devuz/pbx), он же открывает файрволом SIP и голос:
+# оператору — с его адресов, телефонам — из своих частных сетей коробки;
+# остановка АТС закрывает всё обратно.
+# Сеть хоста: SIP 5060 (udp, tcp) и голос 10000–10999 — тысяча портов,
+# пробрасывать их по одному незачем; AMI, ARI и HTTP Asterisk выключены,
+# управление — только `podman exec devuz-pbx asterisk -rx …`. Прав ядра
+# нет, корень только для чтения: пишет АТС лишь в своё состояние (astdb) и
+# в папку записей /var/lib/devuz/pbx/spool, откуда их забирает разбор
+# записей (devuz-svc-pbx-calls).
+# Новые настройки от «Офиса» — devuz-pbx-apply.path (reload без обрыва
+# звонков).
+[Unit]
+Description=DevUz: АТС (Asterisk)
+Wants=devuz-images.service network-online.target devuz-svc-pbx-calls.service
+After=devuz-images.service devuz-box-class.service devuz-firewall.service network-online.target devuz-svc-core.service
+ConditionPathExists=|/etc/devuz/pbx/trunk.conf
+ConditionPathExists=|/etc/devuz/pbx/phones.conf
+
+[Container]
+ContainerName=devuz-pbx
+Image=ghcr.io/egeg23/devuz-pbx:22.10.1
+Pull=never
+Network=host
+Volume=/run/devuz/pbx/conf:/etc/asterisk:ro
+Volume=/var/lib/devuz/pbx/state:/var/lib/devuz-pbx
+Volume=/var/lib/devuz/pbx/spool:/var/spool/devuz-pbx
+# Часы коробки (Ташкент): номер звонка — местное время, как и папка дня.
+Volume=/etc/localtime:/etc/localtime:ro
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+HealthCmd=/usr/local/bin/devuz-pbx-health
+HealthInterval=30s
+HealthStartPeriod=60s
+HealthRetries=3
+HealthOnFailure=kill
+Notify=healthy
+PodmanArgs=--oom-score-adj=-800
+
+[Service]
+ExecCondition=/usr/lib/devuz/pbx-allowed
+ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls
+ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/pbx /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls
+ExecStartPre=/usr/lib/devuz/pbx-setup
+ExecReload=/usr/lib/devuz/pbx-setup
+ExecReload=/usr/bin/podman exec devuz-pbx asterisk -rx "core reload"
+ExecStopPost=/usr/lib/devuz/pbx-setup --firewall-off
+Slice=devuz-tel.slice
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

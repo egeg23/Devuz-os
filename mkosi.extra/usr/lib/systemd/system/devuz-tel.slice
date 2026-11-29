@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Телефония: АТС (devuz-svc-pbx). Голос идёт в реальном времени — 20 мс на
+# пакет, — поэтому вес процессора выше моделей ИИ (devuz-ai.slice, 50) и
+# запас памяти, который ядро не отнимет под давлением. Разбор записей
+# (расшифровка) — не здесь, а в фоне, в devuz-ai.slice.
+[Unit]
+Description=DevUz: телефония (живой голос)
+
+[Slice]
+CPUWeight=500
+IOWeight=500
+MemoryLow=256M
+ManagedOOMPreference=avoid

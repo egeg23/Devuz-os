@@ -1,0 +1,402 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Настройки АТС (devuz-svc-pbx) из файлов «Офиса» в /etc/devuz/pbx:
+#   trunk.conf  — транк оператора (KEY=VALUE, 0600: в нём пароль);
+#   phones.conf — внутренние номера: «номер пароль [имя]» в строке (0600);
+#   calls.conf  — записи: RETENTION_DAYS, STT_LANGUAGE.
+# Формат и допустимые значения — договор v5 в docs/plans/week-06.md.
+# Файлы читаются как данные (не source): ни строки из них не выполняется.
+#
+# Что делает (по умолчанию — всё, перед стартом АТС):
+#   - проверяет файлы; ошибка — строка «DEVUZ-PBX ERROR …» и
+#     /run/devuz/pbx/error (её видит «Офис» в box.json), код 1, прежние
+#     настройки работающей АТС не трогаются;
+#   - пишет настройки Asterisk в /run/devuz/pbx/conf (0700, root): пароли
+#     живут только там и в /etc/devuz/pbx, в журнал не попадают;
+#   - открывает файрволом коробки SIP и голос: от оператора — только с его
+#     адресов, от телефонов — только из своих локальных сетей коробки
+#     (наборы pbx_* в /usr/share/devuz/firewall.nft); ничего не задано —
+#     ничего не открыто;
+#   - токен «Ядра» для разбора записей (задача stt, приоритет night — ниже
+#     всех живых задач) — один раз, 0600, /etc/devuz/pbx-calls/core-token.
+# Ключи: --check — только проверить; --firewall-off — закрыть всё (после
+# остановки АТС).
+# Для проверки на раннере: DEVUZ_PBX_ETC, DEVUZ_PBX_RUN, DEVUZ_PBX_CALLS_RUN, DEVUZ_PBX_NOFW=1,
+# DEVUZ_PBX_NOCORE=1, DEVUZ_PBX_ADDRS (вместо `ip addr`).
+set -u
+export LC_ALL=C.UTF-8
+etc=${DEVUZ_PBX_ETC:-/etc/devuz/pbx}
+run=${DEVUZ_PBX_RUN:-/run/devuz/pbx}
+mode=${1:-all}
+say() { echo "DEVUZ-PBX $*"; }
+err() {
+    say "ERROR $*"
+    mkdir -p "$run" && printf '%s\n' "$*" >"$run/error.new" && mv "$run/error.new" "$run/error"
+    exit 1
+}
+
+fw_sets="pbx_trunk4 pbx_trunk6 pbx_lan4 pbx_lan6"
+fw_off() {
+    [ "${DEVUZ_PBX_NOFW:-}" = 1 ] && return 0
+    for s in $fw_sets; do nft flush set inet devuz "$s" 2>/dev/null; done
+    return 0
+}
+if [ "$mode" = --firewall-off ]; then fw_off; say "файрвол: SIP и голос закрыты"; exit 0; fi
+
+# --- чтение KEY=VALUE без выполнения -------------------------------------
+declare -A T=()
+read_kv() { # файл
+    local line k v n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || err "$(basename "$1"), строка $n: нужно КЛЮЧ=значение"
+        k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+        T[$k]=$v
+    done <"$1"
+}
+# Пароль: 8–128 знаков из латиницы, цифр и . _ ~ ! @ $ % ^ * ( ) + = , : -
+# (без пробелов, кавычек, «;» и «#» — их Asterisk читает как начало
+# комментария, без «\» и «[]»).
+pw_ok() { [[ "$1" =~ ^[A-Za-z0-9._~!@$%^*()+=,:-]{8,128}$ ]]; }
+host_ok() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || [[ "$1" =~ ^[0-9a-fA-F:]+$ ]]; }
+cidr_ok() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || [[ "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]]
+}
+
+# --- внутренние номера --------------------------------------------------
+phones=()       # номера
+declare -A PW=() NAME=()
+if [ -f "$etc/phones.conf" ]; then
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1)); line=${line%$'\r'}
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        read -r num pw name <<<"$line"
+        [[ "$num" =~ ^[1-9][0-9]{2}$ ]] || err "phones.conf, строка $n: внутренний номер — три цифры, 100–999"
+        [ -z "${PW[$num]:-}" ] || err "phones.conf, строка $n: номер $num уже есть"
+        pw_ok "$pw" || err "phones.conf, строка $n (номер $num): пароль — 8–128 знаков, латиница, цифры, . _ ~ ! @ \$ % ^ * ( ) + = , : -"
+        # Имя — только для экрана телефона: буквы (любой азбуки), цифры, пробел, . -
+        # (bash понимает буквы по локали, tr — нет: кириллицу он бы вырезал).
+        name=${name:-}; name=${name//[^[:alnum:] .-]/}; name=${name:0:40}
+        phones+=("$num"); PW[$num]=$pw; NAME[$num]=$name
+    done <"$etc/phones.conf"
+    [ "${#phones[@]}" -le 200 ] || err "phones.conf: больше 200 номеров"
+fi
+
+# --- транк оператора ----------------------------------------------------
+trunk=0
+if [ -f "$etc/trunk.conf" ]; then
+    read_kv "$etc/trunk.conf"
+    trunk=1
+    host=${T[TRUNK_HOST]:-}; port=${T[TRUNK_PORT]:-5060}; tr=${T[TRUNK_TRANSPORT]:-udp}
+    user=${T[TRUNK_USER]:-}; tpw=${T[TRUNK_PASSWORD]:-}; did=${T[TRUNK_NUMBER]:-}
+    reg=${T[TRUNK_REGISTER]:-yes}; inbound=${T[TRUNK_INBOUND]:-}; allow=${T[TRUNK_ALLOW]:-}
+    extip=${T[TRUNK_EXTERNAL_IP]:-}
+    for k in "${!T[@]}"; do
+        case "$k" in TRUNK_HOST|TRUNK_PORT|TRUNK_TRANSPORT|TRUNK_USER|TRUNK_PASSWORD|TRUNK_NUMBER|TRUNK_REGISTER|TRUNK_INBOUND|TRUNK_ALLOW|TRUNK_EXTERNAL_IP) ;;
+            *) err "trunk.conf: неизвестный ключ $k" ;; esac
+    done
+    host_ok "$host" || err "trunk.conf: TRUNK_HOST — имя или адрес сервера оператора"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || err "trunk.conf: TRUNK_PORT — 1–65535"
+    case "$tr" in udp|tcp) ;; *) err "trunk.conf: TRUNK_TRANSPORT — udp или tcp" ;; esac
+    case "$reg" in yes|no) ;; *) err "trunk.conf: TRUNK_REGISTER — yes или no" ;; esac
+    if [ "$reg" = yes ] || [ -n "$user$tpw" ]; then
+        [[ "$user" =~ ^[A-Za-z0-9_.+-]{1,64}$ ]] || err "trunk.conf: TRUNK_USER — логин у оператора (латиница, цифры, _ . + -)"
+        pw_ok "$tpw" || err "trunk.conf: TRUNK_PASSWORD — 8–128 знаков, латиница, цифры, . _ ~ ! @ \$ % ^ * ( ) + = , : -"
+    fi
+    [[ "$did" =~ ^\+?[0-9]{3,15}$ ]] || err "trunk.conf: TRUNK_NUMBER — номер компании, цифры (можно с +)"
+    for x in ${inbound//,/ }; do
+        [ -n "${PW[$x]:-}" ] || err "trunk.conf: TRUNK_INBOUND — номер $x не найден в phones.conf"
+    done
+    for x in ${allow//,/ }; do cidr_ok "$x" || err "trunk.conf: TRUNK_ALLOW — сети через запятую (1.2.3.0/24)"; done
+    [ -z "$extip" ] || [[ "$extip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || err "trunk.conf: TRUNK_EXTERNAL_IP — внешний IPv4 офиса"
+    [ -n "$inbound" ] || inbound=$(IFS=,; echo "${phones[*]}")
+fi
+[ "$trunk" = 1 ] || [ "${#phones[@]}" -gt 0 ] || err "нет ни транка (trunk.conf), ни телефонов (phones.conf) — АТС не нужна"
+
+# --- записи --------------------------------------------------------------
+T=()
+[ -f "$etc/calls.conf" ] && read_kv "$etc/calls.conf"
+days=${T[RETENTION_DAYS]:-30}; lang=${T[STT_LANGUAGE]:-auto}
+[[ "$days" =~ ^[0-9]{1,3}$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 365 ] || err "calls.conf: RETENTION_DAYS — 1–365 дней"
+case "$lang" in auto|ru|uz|en) ;; *) err "calls.conf: STT_LANGUAGE — auto, ru, uz или en" ;; esac
+
+if [ "$mode" = --check ]; then say "настройки в порядке: телефонов ${#phones[@]}, транк — $([ "$trunk" = 1 ] && echo есть || echo нет)"; exit 0; fi
+
+# --- настройки Asterisk ----------------------------------------------------
+umask 077
+new="$run/conf.new"
+rm -rf "$new"; mkdir -p "$new"
+cat >"$new/asterisk.conf" <<'EOF'
+; Создан pbx-setup — не править: перезапишется.
+[directories]
+astetcdir => /etc/asterisk
+astmoddir => /usr/lib/x86_64-linux-gnu/asterisk/modules
+astvarlibdir => /var/lib/asterisk
+astdbdir => /var/lib/devuz-pbx
+astkeydir => /var/lib/asterisk
+astdatadir => /usr/share/asterisk
+astagidir => /usr/share/asterisk/agi-bin
+astspooldir => /var/spool/asterisk
+astrundir => /run/asterisk
+astlogdir => /tmp
+astsbindir => /usr/sbin
+[options]
+documentation_language = en_US
+transmit_silence = yes
+hideconnect = yes
+EOF
+cat >"$new/logger.conf" <<'EOF'
+[general]
+queue_log = no
+[logfiles]
+console => notice,warning,error
+EOF
+# Только нужное: SIP (PJSIP), голос, набор, запись. Без AMI, ARI, HTTP,
+# голосовой почты и чужих протоколов — меньше дверей.
+{
+    echo "[modules]"; echo "autoload = no"
+    for m in res_pjproject res_sorcery_config res_sorcery_memory res_sorcery_astdb res_sorcery_realtime res_timing_timerfd \
+             res_rtp_asterisk res_geolocation res_pjsip res_pjsip_pubsub res_pjsip_session res_pjsip_sdp_rtp res_pjsip_nat res_pjsip_caller_id \
+             res_pjsip_authenticator_digest res_pjsip_outbound_authenticator_digest res_pjsip_registrar \
+             res_pjsip_outbound_registration res_pjsip_endpoint_identifier_user res_pjsip_endpoint_identifier_ip \
+             res_pjsip_dtmf_info res_pjsip_rfc3326 res_pjsip_diversion res_pjsip_dlg_options res_pjsip_logger \
+             chan_pjsip pbx_config app_dial app_mixmonitor app_system app_stack app_playback app_echo app_verbose app_exec func_cut \
+             func_callerid func_channel func_strings func_logic func_cdr bridge_simple bridge_native_rtp bridge_softmix \
+             codec_alaw codec_ulaw codec_g722 codec_resample codec_opus_open_source codec_a_mu \
+             format_wav format_pcm format_sln format_ogg_opus_open_source; do
+        echo "load => $m.so"
+    done
+} >"$new/modules.conf"
+printf '[general]\nenabled = no\n' >"$new/manager.conf"
+# Пустые — иначе Asterisk пишет ошибку на каждый отсутствующий файл.
+for c in features acl udptl pjproject ccss stasis musiconhold geolocation; do : >"$new/$c.conf"; done
+printf '[general]\nenabled = no\n' >"$new/http.conf"
+printf '[general]\nenable = no\n' >"$new/cdr.conf"
+printf '[general]\nenable = no\n' >"$new/cel.conf"
+printf '[general]\nrtpstart = 10000\nrtpend = 10999\nstrictrtp = yes\n' >"$new/rtp.conf"
+printf '[general]\ncountry = ru\n[ru]\ndescription = Russia / Uzbekistan\nringcadence = 1000,4000\ndial = 425\nbusy = 425/350,0/350\nring = 425/1000,0/4000\ncongestion = 425/175,0/175\ncallwaiting = 425/200,0/5000\n' >"$new/indications.conf"
+
+codecs="disallow = all
+allow = alaw,ulaw,g722"
+{
+    echo "; Создан pbx-setup — не править: перезапишется. Пароли — только здесь (0600)."
+    printf '[global]\ntype = global\nuser_agent = DevUz\nendpoint_identifier_order = username,ip\n\n'
+    for proto in udp tcp; do
+        printf '[devuz-%s]\ntype = transport\nprotocol = %s\nbind = 0.0.0.0:5060\n' "$proto" "$proto"
+        if [ "$trunk" = 1 ] && [ -n "$extip" ]; then
+            printf 'external_media_address = %s\nexternal_signaling_address = %s\n' "$extip" "$extip"
+            printf 'local_net = 10.0.0.0/8\nlocal_net = 172.16.0.0/12\nlocal_net = 192.168.0.0/16\nlocal_net = 127.0.0.0/8\n'
+        fi
+        echo
+    done
+    for num in "${phones[@]}"; do
+        nm=${NAME[$num]:-$num}
+        cat <<EOF
+[$num]
+type = endpoint
+context = from-phones
+$codecs
+auth = $num-auth
+aors = $num
+callerid = "$nm" <$num>
+direct_media = no
+rtp_symmetric = yes
+force_rport = yes
+rewrite_contact = yes
+transport = devuz-udp
+
+[$num-auth]
+type = auth
+auth_type = userpass
+username = $num
+password = ${PW[$num]}
+
+[$num]
+type = aor
+max_contacts = 2
+remove_existing = yes
+qualify_frequency = 60
+
+EOF
+    done
+    if [ "$trunk" = 1 ]; then
+        if [ -n "$user" ]; then
+            printf '[devuz-trunk-auth]\ntype = auth\nauth_type = userpass\nusername = %s\npassword = %s\n\n' "$user" "$tpw"
+        fi
+        if [ "$reg" = yes ]; then
+            cat <<EOF
+[devuz-trunk]
+type = registration
+transport = devuz-$tr
+outbound_auth = devuz-trunk-auth
+server_uri = sip:$host:$port
+client_uri = sip:$user@$host:$port
+contact_user = $user
+expiration = 300
+retry_interval = 30
+forbidden_retry_interval = 300
+max_retries = 1000000
+line = yes
+endpoint = devuz-trunk
+
+EOF
+        fi
+        cat <<EOF
+[devuz-trunk]
+type = aor
+contact = sip:$host:$port
+qualify_frequency = 60
+
+[devuz-trunk]
+type = endpoint
+context = from-trunk
+disallow = all
+allow = alaw,ulaw
+aors = devuz-trunk
+transport = devuz-$tr
+direct_media = no
+rtp_symmetric = yes
+force_rport = yes
+rewrite_contact = yes
+EOF
+        [ -n "$user" ] && printf 'outbound_auth = devuz-trunk-auth\nfrom_user = %s\nfrom_domain = %s\n' "$user" "$host"
+        printf '\n[devuz-trunk]\ntype = identify\nendpoint = devuz-trunk\nmatch = %s\n' "$host"
+        for x in ${allow//,/ }; do printf 'match = %s\n' "$x"; done
+        echo
+    fi
+} >"$new/pjsip.conf"
+
+# Набор: внутренние — три цифры; наружу — длиннее, через транк; входящий от
+# оператора — тем, кто в TRUNK_INBOUND (все сразу). Каждый звонок пишется:
+# два канала отдельно (rx — что пришло от звонящего, tx — что ушло к нему),
+# в Opus (Ogg); Asterisk 22 сам вставляет тишину, где канал молчал, —
+# время реплик двух файлов сходится; и общий файл для прослушивания. Итог звонка — devuz-call-end после отбоя. Всё,
+# что приходит снаружи (номер звонящего), — только цифры и «+» (FILTER),
+# прежде чем попасть в команду.
+dial_in=""
+if [ "$trunk" = 1 ]; then
+    for x in ${inbound//,/ }; do dial_in="$dial_in${dial_in:+&}PJSIP/$x"; done
+fi
+{
+    cat <<'EOF'
+; Создан pbx-setup — не править: перезапишется.
+[general]
+static = yes
+writeprotect = yes
+
+[globals]
+SPOOL = /var/spool/devuz-pbx
+
+[devuz-rec]
+; ARG1 — направление (in, out, internal), ARG2 — откуда, ARG3 — куда, ARG4 — внутренний номер.
+exten => s,1,Set(DZ_ID=${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${FILTER(0-9,${UNIQUEID})})
+ same => n,Set(DZ_DIR=${FILTER(a-z,${ARG1})})
+ same => n,Set(DZ_FROM=${FILTER(0-9+,${ARG2})})
+ same => n,Set(DZ_TO=${FILTER(0-9+,${ARG3})})
+ same => n,Set(DZ_EXT=${FILTER(0-9,${ARG4})})
+ same => n,Set(DZ_START=${EPOCH})
+ same => n,MixMonitor(${SPOOL}/${DZ_ID}-mix.opus,r(${SPOOL}/${DZ_ID}-rx.opus)t(${SPOOL}/${DZ_ID}-tx.opus))
+ same => n,Set(CHANNEL(hangup_handler_push)=devuz-end,s,1)
+ same => n,Return()
+
+[devuz-end]
+; Входящий: кто из внутренних ответил — из имени канала («PJSIP/101-0000002a»).
+exten => s,1,Set(DZ_PEER=${CUT(DIALEDPEERNAME,/,2)})
+ same => n,Set(DZ_PEER=${FILTER(0-9,${CUT(DZ_PEER,-,1)})})
+ same => n,ExecIf($["${DZ_EXT}" = ""]?Set(DZ_EXT=${DZ_PEER}))
+ same => n,System(/usr/local/bin/devuz-call-end id=${DZ_ID} dir=${DZ_DIR} from=${DZ_FROM} to=${DZ_TO} ext=${DZ_EXT} start=${DZ_START} end=${EPOCH} talk=${FILTER(0-9,${ANSWEREDTIME})} status=${FILTER(A-Z,${DIALSTATUS})})
+ same => n,Return()
+
+[from-phones]
+exten => _XXX,1,Gosub(devuz-rec,s,1(internal,${CALLERID(num)},${EXTEN},${CALLERID(num)}))
+ same => n,Dial(PJSIP/${EXTEN},60)
+ same => n,Hangup()
+EOF
+    if [ "$trunk" = 1 ]; then
+        cat <<EOF
+exten => _XXXX.,1,Gosub(devuz-rec,s,1(out,$did,\${EXTEN},\${CALLERID(num)}))
+ same => n,Set(CALLERID(all)=$did <$did>)
+ same => n,Dial(PJSIP/\${EXTEN}@devuz-trunk,120)
+ same => n,Hangup()
+exten => _+X.,1,Goto(from-phones,\${EXTEN:1},1)
+
+[from-trunk]
+exten => _X.,1,Goto(from-trunk,s,1)
+exten => _+X.,1,Goto(from-trunk,s,1)
+exten => s,1,Gosub(devuz-rec,s,1(in,\${CALLERID(num)},$did,))
+ same => n,Dial($dial_in,60)
+ same => n,Hangup()
+EOF
+    fi
+} >"$new/extensions.conf"
+chmod 600 "$new"/*.conf
+# Папку не подменяем: она смонтирована в контейнер АТС, а подменённую
+# работающий контейнер не увидел бы (reload прочёл бы старые настройки).
+# Меняем файлы внутри неё — каждый переименованием, целиком.
+mkdir -p "$run/conf"; chmod 700 "$run" "$run/conf"
+for x in "$new"/*.conf; do mv -f "$x" "$run/conf/"; done
+rmdir "$new"
+rm -f "$run/error"
+# Разбору записей — только срок и язык (без паролей): своя папка.
+crun=${DEVUZ_PBX_CALLS_RUN:-/run/devuz/pbx-calls}
+mkdir -p "$crun"; chmod 755 "$crun"
+printf 'RETENTION_DAYS=%s\nSTT_LANGUAGE=%s\n' "$days" "$lang" >"$crun/calls.env.new"
+chmod 644 "$crun/calls.env.new"; mv "$crun/calls.env.new" "$crun/calls.env"
+
+# --- файрвол ---------------------------------------------------------------
+fw_add() { # набор адреса...
+    local set=$1; shift
+    [ $# -gt 0 ] || return 0
+    local list; list=$(IFS=,; echo "$*")
+    nft add element inet devuz "$set" "{ $list }"
+}
+private4() { [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.) ]]; }
+private6() { [[ "${1,,}" =~ ^(f[cd]|fe[89ab]) ]]; }
+t4=() t6=() l4=() l6=()
+if [ "$trunk" = 1 ]; then
+    if [[ "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then t4+=("$host")
+    elif [[ "$host" =~ : ]]; then t6+=("$host")
+    else
+        while read -r a _; do
+            if [[ "$a" =~ : ]]; then t6+=("$a"); else t4+=("$a"); fi
+        done < <(getent ahosts "$host" 2>/dev/null | sort -u -k1,1)
+        [ "${#t4[@]}${#t6[@]}" != 00 ] || say "предупреждение: адрес оператора $host не найден — входящие от него не откроются, пока имя не разрешится (перезапуск АТС)"
+    fi
+    for x in ${allow//,/ }; do if [[ "$x" =~ : ]]; then t6+=("$x"); else t4+=("$x"); fi; done
+fi
+if [ "${#phones[@]}" -gt 0 ]; then
+    # Свои сети коробки: адреса интерфейсов с маской (только частные сети).
+    addrs=${DEVUZ_PBX_ADDRS:-$(ip -o addr show scope global 2>/dev/null | awk '{print $4}'; ip -o -6 addr show scope link 2>/dev/null | awk '{print $4}')}
+    for a in $addrs; do
+        ip=${a%/*}
+        if [[ "$ip" =~ : ]]; then private6 "$ip" && l6+=("$a"); else private4 "$ip" && l4+=("$a"); fi
+    done
+fi
+if [ "${DEVUZ_PBX_NOFW:-}" = 1 ]; then
+    printf 'trunk4=%s\ntrunk6=%s\nlan4=%s\nlan6=%s\n' "${t4[*]:-}" "${t6[*]:-}" "${l4[*]:-}" "${l6[*]:-}" >"$run/firewall.txt"
+else
+    fw_off
+    fw_add pbx_trunk4 "${t4[@]}" && fw_add pbx_trunk6 "${t6[@]}" && fw_add pbx_lan4 "${l4[@]}" && fw_add pbx_lan6 "${l6[@]}" ||
+        err "файрвол: не удалось открыть SIP (наборы pbx_* в таблице inet devuz)"
+fi
+
+# --- токен «Ядра» для разбора записей ---------------------------------------
+if [ "${DEVUZ_PBX_NOCORE:-}" != 1 ]; then
+    tokdir=/etc/devuz/pbx-calls app=/etc/devuz/core/apps.d/pbx.json
+    mkdir -p "$tokdir" /etc/devuz/core/apps.d; chmod 700 "$tokdir"
+    if [ ! -s "$tokdir/core-token" ]; then
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$tokdir/core-token.new"
+        mv "$tokdir/core-token.new" "$tokdir/core-token"
+        say "токен «Ядра» для разбора записей создан"
+    fi
+    h=$(sha256sum <"$tokdir/core-token" | cut -d' ' -f1)
+    want=$(printf '{"token_sha256":"%s","tasks":["stt"],"priority":"night"}' "$h")
+    if [ "$(cat "$app" 2>/dev/null)" != "$want" ]; then
+        ( umask 022; printf '%s\n' "$want" >"$app.new" ) && mv "$app.new" "$app"
+        systemctl reload devuz-svc-core.service 2>/dev/null || true
+    fi
+fi
+say "настройки готовы: телефонов ${#phones[@]}, транк — $([ "$trunk" = 1 ] && echo "$host" || echo нет); открыто: оператор ${#t4[@]}+${#t6[@]} адр., локальные сети ${#l4[@]}+${#l6[@]}; записи хранятся $days дн."

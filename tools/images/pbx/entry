@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# АТС на переднем плане: настройки — /etc/asterisk (их пишет pbx-setup на
+# коробке, в контейнер — только чтение), журнал — в stdout (journald).
+# Без консоли (-c) и без цвета; управляющий сокет — /run/asterisk внутри
+# контейнера (снаружи — только `podman exec devuz-pbx asterisk -rx …`).
+# «calls» — вторая служба образа: разбор записей (devuz-svc-pbx-calls).
+[ "${1:-}" = calls ] && exec /usr/local/bin/devuz-calls
+umask 077
+exec /usr/sbin/asterisk -f -n -C /etc/asterisk/asterisk.conf "$@"
