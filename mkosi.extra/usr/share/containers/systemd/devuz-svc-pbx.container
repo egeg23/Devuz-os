@@ -17,7 +17,7 @@
 # звонков).
 [Unit]
 Description=DevUz: АТС (Asterisk)
-Wants=devuz-images.service network-online.target devuz-svc-pbx-calls.service
+Wants=devuz-images.service network-online.target devuz-svc-pbx-calls.service devuz-svc-pbx-live.service
 After=devuz-images.service devuz-box-class.service devuz-firewall.service network-online.target devuz-svc-core.service
 ConditionPathExists=|/etc/devuz/pbx/trunk.conf
 ConditionPathExists=|/etc/devuz/pbx/phones.conf

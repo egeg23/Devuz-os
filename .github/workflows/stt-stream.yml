@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Замер живого потока службы речи (договор v6): псевдопоток на графах GigaAM
+# (те же engine.py, vad.py, stream.py и модель ONNX, что в коробке) против
+# записи целиком — WER на тех же записях, что stt-uz, и задержки суфлёра
+# (от начала речи до первого промежуточного, от конца речи до окончательного
+# текста). Модель — из кэша задачи gigaam-model (build.yml); кода авторов
+# модели здесь нет. Ничего не собирает и не публикует. Итоги —
+# docs/stt-uz-results.md.
+name: stt-stream
+
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - tools/stt-stream/**
+      - tools/images/stt-gigaam/stream.py
+      - tools/images/stt-gigaam/vad.py
+      - .github/workflows/stt-stream.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stt-stream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - name: Каталог на /mnt
+        run: sudo mkdir -p /mnt/devuz-gigaam && sudo chown "$(id -u):$(id -g)" /mnt/devuz-gigaam
+      - name: Модель GigaAM (кэш задачи gigaam-model)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /mnt/devuz-gigaam/gigaam-v2
+          key: gigaam-onnx-v1-${{ hashFiles('tools/stt-gigaam-model/export.py', 'tools/stt-gigaam-model/source.sha256', 'tools/images/stt-gigaam/engine.py') }}
+          fail-on-cache-miss: true
+      - name: Записи (те же, что в stt-uz)
+        run: |
+          . tools/stt-hybrid/models.lock
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg opus-tools >/dev/null
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install pyarrow==26.0.1 numpy==2.5.5 onnxruntime==1.32.0
+          /tmp/venv/bin/python3 -I tools/stt-bench/prepare.py "$RUNNER_TEMP/data" "$RUNNER_TEMP/cache" $N_SETS
+      - name: Детектор речи — тот же файл, что в образе службы (версия и sha256 из Dockerfile)
+        run: |
+          url=$(sed -n 's/^ARG VAD_URL=//p' tools/images/stt-gigaam/Dockerfile)
+          sha=$(sed -n 's/^ARG VAD_SHA256=//p' tools/images/stt-gigaam/Dockerfile)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/silero_vad.onnx" "$url"
+          echo "$sha  $RUNNER_TEMP/silero_vad.onnx" | sha256sum --strict -c -
+      - name: Поток и запись целиком
+        run: |
+          /tmp/venv/bin/python3 tools/stt-stream/bench.py "$RUNNER_TEMP/data" /mnt/devuz-gigaam/gigaam-v2 "$RUNNER_TEMP/silero_vad.onnx" "$RUNNER_TEMP/run"
+      - name: Таблица
+        run: |
+          t=$RUNNER_TEMP; mkdir -p "$t/res"
+          python3 tools/stt-bench/score.py "$t/data" "$t/run/full" full "Запись целиком" >"$t/res/full.json"
+          python3 tools/stt-bench/score.py "$t/data" "$t/run/stream" stream "Поток" >"$t/res/stream.json"
+          /tmp/venv/bin/python3 tools/stt-stream/report.py "$t/res" "$t/run/latency.json" | tee stream.md >>"$GITHUB_STEP_SUMMARY"
+          cp stream.md "$t/run/" && cp -r "$t/res" "$t/run/res"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stream-results
+          path: ${{ runner.temp }}/run
+          retention-days: 90

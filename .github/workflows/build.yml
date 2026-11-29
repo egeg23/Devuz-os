@@ -122,16 +122,18 @@ jobs:
       - name: Модели — защита от отката и подмена через .new (секунды)
         run: tests/models-safe.sh
 
-      - name: «Ядро» и речь — две модели по языку фразы, свои слова (секунды)
-        run: node --test tests/stt-text.test.js tests/core-stt.test.js
+      - name: «Ядро» и речь — две модели по языку фразы, свои слова, живой поток (секунды)
+        run: node --test tests/stt-text.test.js tests/core-stt.test.js tests/core-stream.test.js
 
-      - name: Речь GigaAM — разбор звука, признаки, сервер (секунды)
+      - name: Речь GigaAM — разбор звука, признаки, детектор речи, поток, сервер (секунды)
         run: |
           sudo apt-get install -y -q --no-install-recommends python3-numpy opus-tools >/dev/null
           python3 -I tests/stt-gigaam-test.py
 
-      - name: АТС — настройки «Офиса», разбор записей, уборка (секунды)
-        run: tests/pbx-test.sh
+      - name: АТС — настройки «Офиса», разбор записей, уборка, мост живого суфлёра (секунды)
+        run: |
+          tests/pbx-test.sh
+          node --test tests/pbx-live.test.js
 
       - name: Установить mkosi v27.1
         uses: systemd/mkosi@ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b # v27.1
@@ -338,6 +340,10 @@ jobs:
           # абоненты подставного оператора.
           sox "$WORK/ru.wav" -r 8000 -c 1 -b 16 "$sp/ru8k.wav"
           sox "$sp/uz.wav" -r 8000 -c 1 -b 16 "$sp/uz8k.wav"
+          # Живой поток (тест GigaAM, договор v6): русская фраза дважды через
+          # паузу 1,5 с — PCM s16le 16 кГц без заголовка, как его шлёт клиент.
+          sox "$WORK/ru.wav" -r 16000 -c 1 -b 16 -e signed-integer "$WORK/ru16p.wav" pad 0.5 1.5
+          sox "$WORK/ru16p.wav" "$WORK/ru16p.wav" -t raw "$sp/live16k.raw"
           ls -la "$sp"
           # Только в MKOSI_DIRS (тестовая сборка и запуски); боевая сборка
           # перечисляет свои деревья явно — модели в ней нет.
@@ -395,6 +401,15 @@ jobs:
             if printf '%s' "$text" | grep -qiE "$3"; then echo "- ✅ $1 ($2): ${ms} мс, «$text»" >>"$GITHUB_STEP_SUMMARY"
             else echo "- ❌ $1 ($2): $out" >>"$GITHUB_STEP_SUMMARY"; echo "::error::GigaAM на раннере: $1 → $out"; rc=1; fi
           done
+          # Живой поток (договор v6): тело кусками, ответ NDJSON — фразы по паузам.
+          t0=$(date +%s%N)
+          out=$(sudo curl -s -m 300 --unix-socket "$run/stt.sock" -H 'x-devuz-priority: live' -H 'transfer-encoding: chunked' \
+                -H 'content-type: application/octet-stream' --data-binary "@$sp/live16k.raw" "http://stt/stream?language=ru&rate=16000")
+          ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+          nf=$(grep -c '"type": "final"' <<<"$out"); np=$(grep -c '"type": "partial"' <<<"$out")
+          if [ "$nf" = 2 ] && grep -qiE 'завтра|совещани|проект' <<<"$out" && grep -q '"vad": "silero"' <<<"$out"; then
+            echo "- ✅ поток live16k.raw: ${ms} мс, фраз $nf, промежуточных $np, детектор Silero" >>"$GITHUB_STEP_SUMMARY"
+          else echo "- ❌ поток: $(head -c 800 <<<"$out")" >>"$GITHUB_STEP_SUMMARY"; echo "::error::поток GigaAM на раннере: $(head -c 400 <<<"$out")"; rc=1; fi
           echo "- память службы: $(sudo podman stats --no-stream --format '{{.MemUsage}}' gigaam-check)" >>"$GITHUB_STEP_SUMMARY"
           sudo podman rm -f gigaam-check >/dev/null
           sudo podman rmi -f "$iid" >/dev/null
@@ -788,7 +803,7 @@ jobs:
           export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=8G --cpus=4 --runtime-size=12G"
           export TEST_CRED=stt-gigaam,http://10.0.2.2:8088/ EXPECT_VERSION="$DEVUZ_VERSION" LOG=stt-gigaam.log TEST_TITLE="Тест речи на GigaAM"
           rc=0; tests/boot-test.sh || rc=$?
-          for k in DOWNLOAD STT_UP ENGINE_PICK SOCKET_ONLY RU_TEXT AUTO_LANG UZ_TEXT UZ_LITE_SKIP UZ_UP UZ_ROUTE UZ_MODEL RU_ROUTE RU_MODEL WORDS UZ_FALLBACK UZ_DOWN STATUS; do
+          for k in DOWNLOAD STT_UP ENGINE_PICK SOCKET_ONLY RU_TEXT AUTO_LANG UZ_TEXT VAD STREAM_LIVE STREAM_FINAL UZ_LITE_SKIP UZ_UP UZ_ROUTE UZ_MODEL RU_ROUTE RU_MODEL WORDS UZ_FALLBACK UZ_DOWN STATUS; do
             line=$(grep -m1 -o "DEVUZ-STT-GIGAAM-TEST $k .*" stt-gigaam.log || true)
             echo "- ${line:-❌ нет DEVUZ-STT-GIGAAM-TEST $k}" >>"$GITHUB_STEP_SUMMARY"
             [ -n "$line" ] || rc=1
@@ -803,8 +818,8 @@ jobs:
           export MKOSI_ARGS="$MKOSI_DIRS --profile=test --image-version=$DEVUZ_VERSION --ram=4G --cpus=4 --runtime-size=12G"
           export TEST_CRED=pbx EXPECT_VERSION="$DEVUZ_VERSION" LOG=pbx.log TEST_TITLE="Тест АТС" TEST_TIMEOUT=1500
           rc=0; tests/boot-test.sh || rc=$?
-          for k in LITE_SKIP PBX_UP LEAST_PRIV FIREWALL_OPEN TRUNK_REGISTERED PHONES_REGISTERED CALL_INTERNAL CALL_IN CALL_OUT EVENTS \
-                   TRANSCRIPT TRANSCRIPT_IN EVENT_TRANSCRIPT CORE_NIGHT STATUS CLEAN APPLY APPLY_BAD_KEPT NO_SECRET_JOURNAL OFFICE_ONLY STOP_CLOSED; do
+          for k in LITE_SKIP LIVE_LITE_SKIP PBX_UP LEAST_PRIV FIREWALL_OPEN TRUNK_REGISTERED PHONES_REGISTERED CALL_INTERNAL CALL_IN CALL_OUT EVENTS \
+                   TRANSCRIPT TRANSCRIPT_IN EVENT_TRANSCRIPT CORE_NIGHT LIVE_UP LIVE_CALL LIVE_CORE LIVE_OFF STATUS CLEAN APPLY APPLY_BAD_KEPT NO_SECRET_JOURNAL OFFICE_ONLY STOP_CLOSED; do
             line=$(grep -m1 -o "DEVUZ-PBX-TEST $k .*" pbx.log || true)
             echo "- ${line:-❌ нет DEVUZ-PBX-TEST $k}" >>"$GITHUB_STEP_SUMMARY"
             [ -n "$line" ] || rc=1

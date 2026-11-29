@@ -3,8 +3,9 @@
 # Настройки АТС (devuz-svc-pbx) из файлов «Офиса» в /etc/devuz/pbx:
 #   trunk.conf  — транк оператора (KEY=VALUE, 0600: в нём пароль);
 #   phones.conf — внутренние номера: «номер пароль [имя]» в строке (0600);
-#   calls.conf  — записи: RETENTION_DAYS, STT_LANGUAGE.
-# Формат и допустимые значения — договор v5 в docs/plans/week-06.md.
+#   calls.conf  — записи: RETENTION_DAYS, STT_LANGUAGE; LIVE=1 — живой
+#                 суфлёр (голос идущего звонка — в «Ядро», договор v6).
+# Формат и допустимые значения — договоры v5 и v6 в docs/plans/week-06.md.
 # Файлы читаются как данные (не source): ни строки из них не выполняется.
 #
 # Что делает (по умолчанию — всё, перед стартом АТС):
@@ -119,9 +120,10 @@ fi
 # --- записи --------------------------------------------------------------
 T=()
 [ -f "$etc/calls.conf" ] && read_kv "$etc/calls.conf"
-days=${T[RETENTION_DAYS]:-30}; lang=${T[STT_LANGUAGE]:-auto}
+days=${T[RETENTION_DAYS]:-30}; lang=${T[STT_LANGUAGE]:-auto}; live=${T[LIVE]:-0}
 [[ "$days" =~ ^[0-9]{1,3}$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 365 ] || err "calls.conf: RETENTION_DAYS — 1–365 дней"
 case "$lang" in auto|ru|uz|en) ;; *) err "calls.conf: STT_LANGUAGE — auto, ru, uz или en" ;; esac
+case "$live" in 0|1) ;; *) err "calls.conf: LIVE — 0 (выключен, по умолчанию) или 1 (живой суфлёр)" ;; esac
 
 if [ "$mode" = --check ]; then say "настройки в порядке: телефонов ${#phones[@]}, транк — $([ "$trunk" = 1 ] && echo есть || echo нет)"; exit 0; fi
 
@@ -155,7 +157,10 @@ queue_log = no
 console => notice,warning,error
 EOF
 # Только нужное: SIP (PJSIP), голос, набор, запись. Без AMI, ARI, HTTP,
-# голосовой почты и чужих протоколов — меньше дверей.
+# голосовой почты и чужих протоколов — меньше дверей. Живой суфлёр
+# (LIVE=1): ChanSpy снимает голос канала, Originate заводит для него
+# местный канал, AudioSocket отдаёт звук мосту на 127.0.0.1:9092 — порта
+# эти модули не открывают; без LIVE=1 в плане набора их не зовёт ничто.
 {
     echo "[modules]"; echo "autoload = no"
     for m in res_pjproject res_sorcery_config res_sorcery_memory res_sorcery_astdb res_sorcery_realtime res_timing_timerfd \
@@ -166,7 +171,8 @@ EOF
              chan_pjsip pbx_config app_dial app_mixmonitor app_system app_stack app_playback app_echo app_verbose app_exec func_cut \
              func_callerid func_channel func_strings func_logic func_cdr bridge_simple bridge_native_rtp bridge_softmix \
              codec_alaw codec_ulaw codec_g722 codec_resample codec_opus_open_source codec_a_mu \
-             format_wav format_pcm format_sln format_ogg_opus_open_source; do
+             format_wav format_pcm format_sln format_ogg_opus_open_source \
+             app_originate app_chanspy app_audiosocket res_audiosocket; do
         echo "load => $m.so"
     done
 } >"$new/modules.conf"
@@ -300,6 +306,17 @@ exten => s,1,Set(DZ_ID=${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${FILTER(0-9,${UNIQU
  same => n,Set(DZ_START=${EPOCH})
  same => n,MixMonitor(${SPOOL}/${DZ_ID}-mix.opus,r(${SPOOL}/${DZ_ID}-rx.opus)t(${SPOOL}/${DZ_ID}-tx.opus))
  same => n,Set(CHANNEL(hangup_handler_push)=devuz-end,s,1)
+EOF
+    if [ "$live" = 1 ]; then
+        cat <<'EOF'
+; Живой суфлёр: голос этого канала (rx) — сразу; голос ответившего (tx) —
+; после ответа (Dial U(devuz-live-tx)), номер звонка ему — по наследству.
+ same => n,Set(__DZ_LIVEID=${DZ_ID})
+ same => n,Set(__DZ_LIVEDIR=${DZ_DIR})
+ same => n,Gosub(devuz-live,go,1(1))
+EOF
+    fi
+    cat <<'EOF'
  same => n,Return()
 
 [devuz-end]
@@ -310,16 +327,48 @@ exten => s,1,Set(DZ_PEER=${CUT(DIALEDPEERNAME,/,2)})
  same => n,System(/usr/local/bin/devuz-call-end id=${DZ_ID} dir=${DZ_DIR} from=${DZ_FROM} to=${DZ_TO} ext=${DZ_EXT} start=${DZ_START} end=${EPOCH} talk=${FILTER(0-9,${ANSWEREDTIME})} status=${FILTER(A-Z,${DIALSTATUS})})
  same => n,Return()
 
+EOF
+    dopt=""
+    if [ "$live" = 1 ]; then
+        cat <<'EOF'
+
+[devuz-live]
+; Живой суфлёр (LIVE=1, договор v6). ARG1: 1 — голос этого канала, 2 —
+; ответившего. UUID для моста — цифрами: голос, направление (1 in, 2 out,
+; 3 internal), длина номера, время и номер звонка, нули до 32 (мост,
+; uuidInfo). Голос снимает ChanSpy (o — только что говорит канал, q s — без
+; звуков, E — до отбоя) в местном канале, AudioSocket отдаёт его мосту.
+exten => go,1,Set(DZ_LN=${FILTER(0-9,${CUT(DZ_LIVEID,-,3)})})
+ same => n,GotoIf($[${LEN(${DZ_LN})} < 1 | ${LEN(${DZ_LN})} > 14]?skip)
+ same => n,Set(DZ_LU=${ARG1}${IF($["${DZ_LIVEDIR}" = "in"]?1:${IF($["${DZ_LIVEDIR}" = "out"]?2:3)})}${IF($[${LEN(${DZ_LN})} < 10]?0)}${LEN(${DZ_LN})})
+ same => n,Set(DZ_LU=${DZ_LU}${FILTER(0-9,${CUT(DZ_LIVEID,-,1)}${CUT(DZ_LIVEID,-,2)})}${DZ_LN}00000000000000000000)
+ same => n,Set(DZ_LU=${DZ_LU:0:8}-${DZ_LU:8:4}-${DZ_LU:12:4}-${DZ_LU:16:4}-${DZ_LU:20:12})
+ same => n,Originate(Local/spy@devuz-live/n,exten,devuz-live,sock,1,10,v(__DZ_SPY=${CHANNEL}^__DZ_UUID=${DZ_LU}))
+ same => n(skip),Return()
+exten => sock,1,AudioSocket(${DZ_UUID},127.0.0.1:9092)
+ same => n,Hangup()
+exten => spy,1,Answer()
+ same => n,ChanSpy(${DZ_SPY},qosE)
+ same => n,Hangup()
+
+[devuz-live-tx]
+exten => s,1,Gosub(devuz-live,go,1(2))
+ same => n,Return()
+EOF
+        dopt=",U(devuz-live-tx)"
+    fi
+    cat <<EOF
+
 [from-phones]
-exten => _XXX,1,Gosub(devuz-rec,s,1(internal,${CALLERID(num)},${EXTEN},${CALLERID(num)}))
- same => n,Dial(PJSIP/${EXTEN},60)
+exten => _XXX,1,Gosub(devuz-rec,s,1(internal,\${CALLERID(num)},\${EXTEN},\${CALLERID(num)}))
+ same => n,Dial(PJSIP/\${EXTEN},60$dopt)
  same => n,Hangup()
 EOF
     if [ "$trunk" = 1 ]; then
         cat <<EOF
 exten => _XXXX.,1,Gosub(devuz-rec,s,1(out,$did,\${EXTEN},\${CALLERID(num)}))
  same => n,Set(CALLERID(all)=$did <$did>)
- same => n,Dial(PJSIP/\${EXTEN}@devuz-trunk,120)
+ same => n,Dial(PJSIP/\${EXTEN}@devuz-trunk,120$dopt)
  same => n,Hangup()
 exten => _+X.,1,Goto(from-phones,\${EXTEN:1},1)
 
@@ -327,7 +376,7 @@ exten => _+X.,1,Goto(from-phones,\${EXTEN:1},1)
 exten => _X.,1,Goto(from-trunk,s,1)
 exten => _+X.,1,Goto(from-trunk,s,1)
 exten => s,1,Gosub(devuz-rec,s,1(in,\${CALLERID(num)},$did,))
- same => n,Dial($dial_in,60)
+ same => n,Dial($dial_in,60$dopt)
  same => n,Hangup()
 EOF
     fi
@@ -343,7 +392,7 @@ rm -f "$run/error"
 # Разбору записей — только срок и язык (без паролей): своя папка.
 crun=${DEVUZ_PBX_CALLS_RUN:-/run/devuz/pbx-calls}
 mkdir -p "$crun"; chmod 755 "$crun"
-printf 'RETENTION_DAYS=%s\nSTT_LANGUAGE=%s\n' "$days" "$lang" >"$crun/calls.env.new"
+printf 'RETENTION_DAYS=%s\nSTT_LANGUAGE=%s\nLIVE=%s\n' "$days" "$lang" "$live" >"$crun/calls.env.new"
 chmod 644 "$crun/calls.env.new"; mv "$crun/calls.env.new" "$crun/calls.env"
 
 # --- файрвол ---------------------------------------------------------------
@@ -398,5 +447,24 @@ if [ "${DEVUZ_PBX_NOCORE:-}" != 1 ]; then
         ( umask 022; printf '%s\n' "$want" >"$app.new" ) && mv "$app.new" "$app"
         systemctl reload devuz-svc-core.service 2>/dev/null || true
     fi
+    # Живой суфлёр (LIVE=1): свой токен моста — только stt-live, приоритет
+    # live (впереди ночных записей). LIVE=0 — права у токена отняты.
+    ltok=/etc/devuz/pbx-live lapp=/etc/devuz/core/apps.d/pbx-live.json
+    if [ "$live" = 1 ]; then
+        mkdir -p "$ltok"; chmod 700 "$ltok"
+        if [ ! -s "$ltok/core-token" ]; then
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$ltok/core-token.new"
+            mv "$ltok/core-token.new" "$ltok/core-token"
+            say "токен «Ядра» для живого суфлёра создан"
+        fi
+        h=$(sha256sum <"$ltok/core-token" | cut -d' ' -f1)
+        want=$(printf '{"token_sha256":"%s","tasks":["stt-live"],"priority":"live"}' "$h")
+        if [ "$(cat "$lapp" 2>/dev/null)" != "$want" ]; then
+            ( umask 022; printf '%s\n' "$want" >"$lapp.new" ) && mv "$lapp.new" "$lapp"
+            systemctl reload devuz-svc-core.service 2>/dev/null || true
+        fi
+    elif [ -e "$lapp" ]; then
+        rm -f "$lapp"; systemctl reload devuz-svc-core.service 2>/dev/null || true
+    fi
 fi
-say "настройки готовы: телефонов ${#phones[@]}, транк — $([ "$trunk" = 1 ] && echo "$host" || echo нет); открыто: оператор ${#t4[@]}+${#t6[@]} адр., локальные сети ${#l4[@]}+${#l6[@]}; записи хранятся $days дн."
+say "настройки готовы: телефонов ${#phones[@]}, транк — $([ "$trunk" = 1 ] && echo "$host" || echo нет); открыто: оператор ${#t4[@]}+${#t6[@]} адр., локальные сети ${#l4[@]}+${#l6[@]}; записи хранятся $days дн.; живой суфлёр — $([ "$live" = 1 ] && echo включён || echo выключен)"
