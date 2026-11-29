@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Проверки службы речи GigaAM без модели и без onnxruntime (секунды, на
-раннере до сборки): разбор звука, признаки, нарезка, словарь, сервер на
-сокете с подставным движком. Совпадение признаков и текста с torch авторов
+раннере до сборки): разбор звука, признаки, нарезка (и по паузам детектора
+речи), словарь, живой поток (фразы, промежуточный и окончательный текст,
+придержка медленной модели), сервер на сокете с подставным движком (поток
+chunked → NDJSON, живой приоритет мимо ночного замка). Silero VAD —
+настоящий — проверяется в образе (шаг «подписанный образ и модель на
+раннере» в build.yml). Совпадение признаков и текста с torch авторов
 проверяет export.py на настоящей модели (задача gigaam-model в build.yml).
 
 Запуск: python3 -I tests/stt-gigaam-test.py  (нужен только numpy)."""
@@ -24,6 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "images", "stt-gigaam"))
 import engine  # noqa: E402
 import server  # noqa: E402
+import stream  # noqa: E402
+import vad  # noqa: E402
 
 SR = 16000
 
@@ -182,6 +188,107 @@ class Tokens(unittest.TestCase):
             engine.language_vector("xx", langs, 32)
 
 
+def speechy(sec, rate, seed=0):
+    """«Речь» для детектора по громкости: шум с огибающей слогов."""
+    rnd = np.random.default_rng(seed)
+    t = np.arange(int(sec * rate)) / rate
+    return (rnd.standard_normal(len(t)) * 0.2 * (0.6 + 0.4 * np.sin(2 * np.pi * 4 * t))).astype(np.float32)
+
+
+def talk(rate, parts):
+    """parts: [(«s»|«q», секунд)] → звук и где кончалась речь."""
+    out, ends, starts, pos = [], [], [], 0
+    for i, (k, sec) in enumerate(parts):
+        x = speechy(sec, rate, i) if k == "s" else np.zeros(int(sec * rate), np.float32)
+        if k == "s":
+            starts.append(pos / rate)
+            ends.append((pos + len(x)) / rate)
+        out.append(x)
+        pos += len(x)
+    return np.concatenate(out), starts, ends
+
+
+class Stream(unittest.TestCase):
+    def run_session(self, rate, x, packet=0.1, **kw):
+        seen = []
+        ses = stream.Session(lambda y: seen.append(len(y)) or f"фраза {len(y) / SR:.1f}", vad.Energy(rate),
+                             sr=rate, resample=engine.resample, **kw)
+        ev = []
+        step = int(packet * rate)
+        for i in range(0, len(x), step):
+            ev += ses.feed(x[i:i + step])
+        ev += ses.flush()
+        return ses, ev, seen
+
+    def test_two_phrases_partial_and_final(self):
+        for rate in (16000, 8000):
+            x, starts, ends = talk(rate, [("q", 0.8), ("s", 2.5), ("q", 1.0), ("s", 1.6), ("q", 1.0)])
+            ses, ev, _ = self.run_session(rate, x)
+            fin = [e for e in ev if e["type"] == "final"]
+            part = [e for e in ev if e["type"] == "partial"]
+            self.assertEqual(len(fin), 2, ev)
+            self.assertEqual([e["id"] for e in fin], [0, 1])
+            for e, a, b in zip(fin, starts, ends):
+                self.assertLess(abs(e["start"] - a), 0.45, e)  # с прероллом 0,3 с
+                self.assertLess(abs(e["end"] - b), 0.15, e)
+            self.assertTrue(part and part[0]["id"] == 0 and part[0]["start"] == fin[0]["start"], ev)
+            self.assertEqual(ses.finals, 2)
+
+    def test_end_of_stream_flushes(self):
+        x, _, _ = talk(SR, [("q", 0.5), ("s", 1.5)])
+        _, ev, _ = self.run_session(SR, x)
+        self.assertEqual([e["type"] for e in ev][-1], "final")
+
+    def test_silence_and_click(self):
+        x, _, _ = talk(SR, [("q", 2.0), ("s", 0.05), ("q", 2.0)])
+        _, ev, seen = self.run_session(SR, x)
+        self.assertEqual([e for e in ev if e["type"] == "final"], [])
+
+    def test_long_phrase_cut(self):
+        x, _, _ = talk(SR, [("q", 0.5), ("s", 20.0), ("q", 1.0)])
+        _, ev, seen = self.run_session(SR, x, max_s=8.0)
+        fin = [e for e in ev if e["type"] == "final"]
+        self.assertGreaterEqual(len(fin), 3, fin)
+        for e in fin:
+            self.assertLessEqual(e["end"] - e["start"], 8.1)
+        for a, b in zip(fin, fin[1:]):
+            self.assertAlmostEqual(a["end"], b["start"], delta=0.05)
+
+    def test_slow_model_throttles_partials(self):
+        """Распознавание медленнее речи — промежуточных меньше, поток не отстаёт."""
+        x, _, _ = talk(SR, [("q", 0.5), ("s", 8.0), ("q", 1.0)])
+        clock = [0.0]
+
+        def slow(y):
+            clock[0] += 2.0  # «распознавание» 2 с на любой кусок
+            return "т"
+        ses = stream.Session(slow, vad.Energy(SR), sr=SR, clock=lambda: clock[0])
+        ev = []
+        for i in range(0, len(x), SR // 10):
+            ev += ses.feed(x[i:i + SR // 10])
+        parts = sum(1 for e in ev if e["type"] == "partial")
+        calls = clock[0] / 2.0
+        self.assertLessEqual(calls, 4, f"распознаваний {calls}")  # без придержки было бы ~12
+
+
+class SplitVad(unittest.TestCase):
+    def test_cut_in_pause_and_drop_silence(self):
+        w, n = 512, 70 * SR
+        probs = np.full(n // w, 0.9, np.float32)
+        for q in (18, 41):
+            probs[q * SR // w:(q * SR + SR) // w] = 0.05
+        probs[55 * SR // w:] = 0.01  # хвост без речи
+        segs = vad.split_by_vad(probs, n, w)
+        self.assertTrue(all(b - a <= 25 * SR for a, b in segs))
+        self.assertTrue(abs(segs[0][1] / SR - 18.5) < 0.1, segs)
+        self.assertTrue(abs(segs[1][1] / SR - 41.5) < 0.1, segs)
+        self.assertLess(segs[-1][1], n)  # тишина в конце не распознаётся
+
+    def test_short(self):
+        self.assertEqual(vad.split_by_vad(np.full(10, 0.9), 5000, 512), [(0, 5000)])
+        self.assertEqual(vad.split_by_vad(np.full(10, 0.1), 5000, 512), [])
+
+
 class FakeEngine:
     languages = ["ru", "en", "uz"]
 
@@ -192,6 +299,18 @@ class FakeEngine:
         self.calls.append((len(x), lang))
         return {"text": "привет мир", "duration": round(len(x) / SR, 3),
                 "segments": [{"start": 0.0, "end": round(len(x) / SR, 2), "text": "привет мир"}]}
+
+
+class TextEngine(FakeEngine):
+    """Движок с кусками (как настоящий): text на кусок ≤ 25 с."""
+    max_s = 25.0
+
+    def text(self, x, lang):
+        self.calls.append((len(x), lang))
+        return f"кусок {len(x) / SR:.1f}"
+
+    def transcribe(self, x, lang):  # настоящий сервер с text() его не зовёт
+        raise AssertionError("transcribe не нужен")
 
 
 def core_multipart(audio, lang):
@@ -243,7 +362,7 @@ class Server(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
 
     def test_health(self):
-        self.assertEqual(ask(self.sock, "GET", "/health"), (200, {"status": "ok"}))
+        self.assertEqual(ask(self.sock, "GET", "/health"), (200, {"status": "ok", "vad": "energy", "streams": 0}))
         self.assertEqual(ask(self.sock, "GET", "/nope")[0], 404)
 
     def test_inference_like_core(self):
@@ -269,6 +388,77 @@ class Server(unittest.TestCase):
         self.assertEqual(ask(self.sock, "POST", "/inference", b"x", "multipart/form-data; boundary=zz")[0], 400)
         self.assertEqual(ask(self.sock, "POST", "/inference", b"x", "text/plain")[0], 400)
         self.assertEqual(self.eng.calls, [])
+
+    def test_stream_chunked(self):
+        self.srv.engine = TextEngine()
+        x, _, _ = talk(8000, [("q", 0.6), ("s", 2.0), ("q", 1.0), ("s", 1.2), ("q", 0.8)])
+        pcm = (x * 32767).astype("<i2").tobytes()
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(30)
+        s.connect(self.sock)
+        s.sendall(b"POST /stream?language=uz&rate=8000&pause=0.5 HTTP/1.1\r\nhost: stt\r\n"
+                  b"x-devuz-priority: live\r\ntransfer-encoding: chunked\r\n\r\n")
+        for i in range(0, len(pcm), 1601):  # нечётные куски: отсчёт режется пополам
+            c = pcm[i:i + 1601]
+            s.sendall(b"%x\r\n%s\r\n" % (len(c), c))
+        s.sendall(b"0\r\n\r\n")
+        data = b""
+        while True:
+            c = s.recv(65536)
+            if not c:
+                break
+            data += c
+        s.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        self.assertIn(b"200", head.split(b"\r\n")[0])
+        self.assertIn(b"application/x-ndjson", head)
+        lines, rest = [], body
+        while rest:
+            size, _, rest = rest.partition(b"\r\n")
+            n = int(size, 16)
+            if not n:
+                break
+            lines += [json.loads(l) for l in rest[:n].decode().splitlines()]
+            rest = rest[n + 2:]
+        types = [e["type"] for e in lines]
+        self.assertEqual(types[0], "ready")
+        self.assertEqual(types[-1], "end")
+        fin = [e for e in lines if e["type"] == "final"]
+        self.assertEqual(len(fin), 2, lines)
+        self.assertEqual(fin[0]["language"], "uz")
+        self.assertIn("partial", types)
+        self.assertAlmostEqual(lines[-1]["duration"], len(x) / 8000, delta=0.01)
+        self.assertEqual(ask(self.sock, "GET", "/health")[1]["streams"], 0)
+
+    def test_stream_bad_args(self):
+        self.srv.engine = TextEngine()
+        self.assertEqual(ask(self.sock, "POST", "/stream?rate=44100")[0], 400)
+        self.assertEqual(ask(self.sock, "POST", "/stream?language=xx")[0], 400)
+        self.srv.max_streams = 0
+        self.assertEqual(ask(self.sock, "POST", "/stream?rate=16000")[0], 503)
+
+    def test_live_not_behind_night(self):
+        """Длинная ночная запись держит замок — живой кусок идёт сразу."""
+        self.srv.engine = TextEngine()
+        with self.srv.lock:
+            done = []
+            t = threading.Thread(target=lambda: done.append(self.srv.text(np.zeros(SR, np.float32), "ru", "live")))
+            t.start(); t.join(5)
+            self.assertEqual(done, ["кусок 1.0"])
+            t2 = threading.Thread(target=lambda: done.append(self.srv.text(np.zeros(SR, np.float32), "ru", "night")))
+            t2.start(); t2.join(0.5)
+            self.assertEqual(len(done), 1)  # ночной ждёт замок
+        t2.join(5)
+        self.assertEqual(len(done), 2)
+
+    def test_inference_cuts_by_vad_fallback(self):
+        self.srv.engine = TextEngine()
+        x = np.concatenate([speechy(20, SR), np.zeros(SR // 2, np.float32), speechy(20, SR, 1)])
+        ctype, body = core_multipart(wav_bytes(x, SR), "ru")
+        code, j = ask(self.sock, "POST", "/inference", body, ctype)
+        self.assertEqual(code, 200, j)
+        self.assertEqual(len(j["segments"]), 2)
+        self.assertTrue(all(b <= 25 * SR for b, _ in self.srv.engine.calls))
 
     def test_multipart_parser(self):
         ctype, body = core_multipart(b"\r\n--devuz-not-boundary\r\nAUDIO\r\n", "ru")

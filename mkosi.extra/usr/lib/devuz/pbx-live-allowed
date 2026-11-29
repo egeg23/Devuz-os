@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Можно ли живой суфлёр — ExecCondition= моста devuz-svc-pbx-live: класс
+# коробки Про и старше (как у АТС, pbx-allowed) и LIVE=1 в настройках
+# звонков (calls.conf «Офиса»; pbx-setup переносит его в calls.env). По
+# умолчанию выключен — мост пропускается без ошибки.
+/usr/lib/devuz/pbx-allowed >/dev/null || { echo "DEVUZ-PBX-LIVE живой суфлёр — только на Про и старше: пропускаю"; exit 1; }
+env=${DEVUZ_PBX_CALLS_ENV:-/run/devuz/pbx-calls/calls.env}
+grep -qx 'LIVE=1' "$env" 2>/dev/null && exit 0
+echo "DEVUZ-PBX-LIVE живой суфлёр выключен (LIVE=1 в calls.conf нет): пропускаю"
+exit 1

@@ -11,6 +11,10 @@
 #  4. через «Ядро» (задача stt) те же фразы, что у whisper: русская
 #     (голосовое OGG/Opus) при language=auto и узбекская (WAV) при
 #     language=uz → текст; замер времени;
+#  4а. живой поток (договор v6): детектор речи — Silero; звук в реальном
+#     времени (две русские фразы через паузу) через «Ядро» (задача stt-live,
+#     приоритет live) → промежуточный текст во время фразы и окончательный
+#     после паузы; задержки — в журнал;
 #  5. box.json для «Офиса» видит службу речи GigaAM;
 #  6. режим «две модели» (класс Про): вторая служба whisper на своём сокете
 #     (тестовая модель small вместо узбекской), «Ядро» шлёт language=uz ей,
@@ -104,6 +108,27 @@ else say "ERROR при auto язык: $(head -c 200 /tmp/stt.out)"; fail=1; fi
 # Узбекский голос espeak-ng грубый: без подсказки GigaAM слышит в нём шум,
 # с language=uz — фразу целиком (сверено с torch в задаче gigaam-model).
 hear UZ_TEXT "$speech/uz.wav" uz 'assalom|alaykum|ertaga|soat'
+
+# 4а. Живой поток: клиент в контейнере Node коробки (как «Офис» и мост АТС).
+h=$(curl -s -m 10 --unix-socket /run/devuz/stt/stt.sock http://stt/health)
+if [[ "$h" == *'"vad": "silero"'* ]]; then say "VAD ok: детектор речи — Silero VAD (файл в образе службы): $h"
+else say "ERROR детектор речи: $h"; fail=1; fi
+ltok=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '{"token_sha256":"%s","tasks":["stt-live"],"priority":"live"}\n' "$(printf %s "$ltok" | sha256sum | cut -d' ' -f1)" >/etc/devuz/core/apps.d/test-live.json
+systemctl reload devuz-svc-core.service; sleep 1
+out=$(podman run --rm --network host --read-only -v /usr/lib/devuz/stt-live-client.js:/c.js:ro -v "$speech:/s:ro" \
+      ghcr.io/egeg23/devuz-node:22 node /c.js /s/live16k.raw 16000 "model=stt-live&language=ru" "$ltok" 2>&1 | tail -n1)
+nparts=$(grep -o '"type":"partial"' <<<"$out" | wc -l)
+nfin=$(grep -o '"type":"final"' <<<"$out" | wc -l)
+lat=$(sed -n 's/.*"latency":\(\[.*\]\)}$/\1/p' <<<"$out")
+ftext=$(grep -o '"type":"final"[^}]*' <<<"$out" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p' | head -n1)
+if [ "$nparts" -ge 1 ] && grep -q '"type":"ready"' <<<"$out"; then
+    say "STREAM_LIVE ok: промежуточных $nparts во время речи, задержки (с) $lat"
+else say "ERROR живой поток: $(head -c 600 <<<"$out")"; fail=1; fi
+if [ "$nfin" = 2 ] && printf '%s' "$ftext" | grep -qiE 'завтра|совещани|проект'; then
+    say "STREAM_FINAL ok: две фразы по паузе, окончательный текст: «${ftext:0:100}»"
+else say "ERROR окончательные фразы ($nfin): $(head -c 600 <<<"$out")"; fail=1; fi
+rm -f /etc/devuz/core/apps.d/test-live.json; systemctl reload devuz-svc-core.service
 
 # 6. Две модели. Класс Про — заводской фиксацией (в ВМ 8 ГБ, по железу — Лайт).
 u=devuz-svc-stt-uz.service

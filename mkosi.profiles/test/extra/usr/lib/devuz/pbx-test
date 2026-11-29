@@ -16,6 +16,11 @@
 #     (apply): верные — без перезапуска, с ошибкой — АТС на прежних, ошибка
 #     видна «Офису»; убрали настройки — АТС остановлена, файрвол закрыт;
 #  7. паролей нет в журнале; записи видит только «Офис».
+#  8. живой суфлёр (LIVE=1, договор v6): мост слушает только 127.0.0.1:9092,
+#     входящий звонок — голоса через ChanSpy и AudioSocket в мост, оттуда
+#     в «Ядро» (stt-live; whisper потока не умеет — «Ядро» режет по паузам
+#     само), реплики по ролям в live/<день>/<id>.jsonl и событие «live»;
+#     LIVE=0 — мост остановлен, токен отозван; на Лайт мост не запускается.
 # Потом — обычная самопроверка.
 set -u
 export LC_ALL=C.UTF-8
@@ -41,6 +46,14 @@ if [ "$(systemctl is-active "$p")" != active ] && journalctl -b -u "$p" --no-pag
 else
     say "ERROR на Лайт: АТС $(systemctl is-active "$p"), наборы файрвола «$(sets)»"; fail=1
 fi
+mkdir -p /run/devuz/pbx-calls; printf 'LIVE=1\n' >/run/devuz/pbx-calls/calls.env
+systemctl start devuz-svc-pbx-live.service 2>/dev/null
+if [ "$(systemctl is-active devuz-svc-pbx-live.service)" != active ] && journalctl -b -u devuz-svc-pbx-live --no-pager -o cat | grep -q 'только на Про'; then
+    say "LIVE_LITE_SKIP ok: на Лайт мост живого суфлёра не запускается и при LIVE=1"
+else
+    say "ERROR на Лайт мост: $(systemctl is-active devuz-svc-pbx-live.service)"; fail=1
+fi
+rm -f /run/devuz/pbx-calls/calls.env
 
 # 2–3. Про: «оператор», настройки, запуск.
 echo pro >/etc/devuz/box-class; systemctl restart devuz-box-class.service
@@ -291,6 +304,50 @@ u=$(grep -h '"app":"pbx"' /var/lib/devuz/core/usage-*.jsonl 2>/dev/null | tail -
 if [ -n "$u" ] && [[ "$u" == *'"prio":"night"'* ]]; then say "CORE_NIGHT ok: расшифровка шла через «Ядро» токеном pbx с приоритетом night"
 else say "ERROR учёт «Ядра» по pbx: «$u»"; fail=1; fi
 
+# 8. Живой суфлёр.
+lv=devuz-svc-pbx-live.service
+printf 'RETENTION_DAYS=30\nSTT_LANGUAGE=ru\nLIVE=1\n' >"$etc/calls.conf"; date +%s%N >"$etc/apply"
+for i in $(seq 60); do systemctl -q is-active "$lv" && ss -Hltn 2>/dev/null | grep -q '127.0.0.1:9092' && break; sleep 1; done
+lport=$(ss -Hltn 2>/dev/null | awk '$4 ~ /:9092$/ {print $4}' | tr '\n' ' ')
+if systemctl -q is-active "$lv" && [ "$lport" = "127.0.0.1:9092 " ] && grep -q '"tasks":\["stt-live"\],"priority":"live"' /etc/devuz/core/apps.d/pbx-live.json &&
+   [ "$(podman inspect devuz-pbx-live --format '{{.HostConfig.ReadonlyRootfs}} {{.EffectiveCaps}}' 2>&1)" = "true []" ]; then
+    say "LIVE_UP ok: LIVE=1 — мост поднялся, слушает только $lport, токен stt-live/live, корень только для чтения, прав ядра нет"
+else
+    say "ERROR мост: $(systemctl is-active "$lv"), порт «$lport», $(cat /etc/devuz/core/apps.d/pbx-live.json 2>&1)"
+    journalctl -b -u "$lv" -u devuz-pbx-apply --no-pager -o cat -n 30; fail=1
+fi
+lcalls_before=$(ls "$calls"/*/ 2>/dev/null | wc -l)
+fast 'channel originate Local/998712000000@fake-dial extension talk@fake-out' >/dev/null
+lf=""
+for i in $(seq 120); do
+    lf=$(ls -t "$calls"/live/*/*.jsonl 2>/dev/null | head -n1)
+    [ -n "$lf" ] && grep -q '"speaker":"operator"' "$lf" && grep -q '"kind":"final"' "$lf" && break
+    sleep 1
+done
+spkl() { podman run --rm --network none -v "$1:/t.jsonl:ro" --entrypoint jq "$img" -r "$2" /t.jsonl 2>/dev/null; }
+if [ -n "$lf" ]; then
+    opl=$(spkl "$lf" 'select(.kind=="final" and .speaker=="operator") | .text' | tr '\n' ' ')
+    ids=$(spkl "$lf" '.id' | sort -u | tr '\n' ' ')
+fi
+if [ -n "$lf" ] && printf '%s' "$opl" | grep -qiE 'завтр|совещ|проект|десят|здравств' && [ "$(stat -c %a "$lf")" = 600 ] &&
+   grep -q "\"event\":\"live\",\"id\":\"${ids% }\"" "$calls"/events/*.jsonl; then
+    say "LIVE_CALL ok: входящий звонок — оператор во время разговора: «${opl:0:80}»; файл $(basename "$lf") 0600, событие «live» для «Офиса»"
+else
+    say "ERROR живой суфлёр в звонке: файл «$lf», оператор «${opl:-}», $(head -c 400 "${lf:-/dev/null}" 2>&1)"
+    journalctl -b -u "$lv" --no-pager -o cat -n 30; podman logs --tail 20 devuz-pbx 2>&1 | grep -iE 'audiosocket|chanspy|originate' | head; fail=1
+fi
+u=$(grep -h '"app":"pbx-live"' /var/lib/devuz/core/usage-*.jsonl 2>/dev/null | grep '"stream":true' | tail -n1)
+if [[ "$u" == *'"prio":"live"'* ]] && [[ "$u" == *'"task":"stt-live"'* ]]; then
+    say "LIVE_CORE ok: поток шёл через «Ядро» токеном pbx-live, приоритет live: $(sed -n 's/.*\("mode":"[a-z]*"\).*\("audio_s":[0-9.]*\).*\("finals":[0-9]*\).*/\1 \2 \3/p' <<<"$u")"
+else say "ERROR учёт живого потока: «$u»"; fail=1; fi
+printf 'RETENTION_DAYS=30\nSTT_LANGUAGE=ru\n' >"$etc/calls.conf"; date +%s%N >"$etc/apply"
+for i in $(seq 60); do systemctl -q is-active "$lv" || break; sleep 1; done
+sleep 2
+if ! systemctl -q is-active "$lv" && [ ! -e /etc/devuz/core/apps.d/pbx-live.json ] && ! grep -q devuz-live /run/devuz/pbx/conf/extensions.conf; then
+    say "LIVE_OFF ok: LIVE=0 — мост остановлен, токен отозван, в плане набора суфлёра нет"
+else say "ERROR после LIVE=0: мост $(systemctl is-active "$lv"), $(ls /etc/devuz/core/apps.d/)"; fail=1; fi
+for i in $(seq 60); do systemctl -q is-active devuz-pbx-apply.service || break; sleep 1; done
+
 # 6. box.json, уборка, настройки от «Офиса».
 systemctl start devuz-status.service
 bj=$(grep -o '"pbx":{[^}]*}' /run/devuz/status/box.json)
@@ -343,6 +400,6 @@ podman rm -f fake >/dev/null 2>&1
 systemctl stop devuz-svc-stt.service "$c" 2>/dev/null
 rm -f /etc/devuz/box-class /etc/devuz/stt-model "$etc/calls.conf" "$etc/apply"; rm -rf /var/lib/devuz/models/whisper-small-q5
 systemctl restart devuz-box-class.service
-systemctl reset-failed "$p" "$c" devuz-svc-stt.service devuz-stt-verify.service 'devuz-alert@*' 2>/dev/null
+systemctl reset-failed "$p" "$c" devuz-svc-pbx-live.service devuz-svc-stt.service devuz-stt-verify.service 'devuz-alert@*' 2>/dev/null
 if [ "$fail" -eq 0 ]; then say OK; else say FAIL; fi
 systemctl start --no-block devuz-selftest.service

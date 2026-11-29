@@ -52,6 +52,21 @@ fw=$(cat "$run/firewall.txt")
 if grep -qx 'lan4=192.168.10.5/24 10.1.2.3/16' <<<"$fw" && grep -qx 'lan6=fe80::1/64' <<<"$fw" && grep -q 'trunk4=.*203.0.113.0/24' <<<"$fw"; then
     ok FIREWALL_SETS "телефоны — только частные сети коробки (публичные адреса пропущены), оператор — его сети"
 else bad FIREWALL_SETS "$fw"; fi
+# Живой суфлёр (LIVE=1, договор v6): голос в мост через ChanSpy + AudioSocket.
+if ! grep -q 'devuz-live' "$c/extensions.conf" && ! grep -q 'U(devuz-live-tx)' "$c/extensions.conf" && grep -q '^LIVE=0$' "$w/crun/calls.env"; then
+    ok LIVE_OFF "по умолчанию суфлёр выключен: в плане набора его нет, LIVE=0"
+else bad LIVE_OFF "$(grep -n live "$c/extensions.conf")"; fi
+printf 'RETENTION_DAYS=90\nLIVE=1\n' >"$etc/calls.conf"
+out=$("$setup" 2>&1); rc=$?
+if [ "$rc" = 0 ] && grep -q '^\[devuz-live\]$' "$c/extensions.conf" && grep -q '^ same => n,Gosub(devuz-live,go,1(1))$' "$c/extensions.conf" &&
+   grep -q '^ same => n,Dial(PJSIP/101,60,U(devuz-live-tx))$' "$c/extensions.conf" &&
+   grep -q '^ same => n,Dial(PJSIP/${EXTEN}@devuz-trunk,120,U(devuz-live-tx))$' "$c/extensions.conf" &&
+   grep -q '^exten => sock,1,AudioSocket(${DZ_UUID},127.0.0.1:9092)$' "$c/extensions.conf" &&
+   grep -q '^ same => n,ChanSpy(${DZ_SPY},qosE)$' "$c/extensions.conf" &&
+   grep -q '^load => app_audiosocket.so$' "$c/modules.conf" && grep -q '^LIVE=1$' "$w/crun/calls.env"; then
+    ok LIVE_ON "LIVE=1: голос звонящего — сразу, ответившего — после ответа (U), AudioSocket только на 127.0.0.1:9092"
+else bad LIVE_ON "код $rc, «$out», $(grep -n -i live "$c/extensions.conf" | head -5)"; fi
+printf 'RETENTION_DAYS=90\n' >"$etc/calls.conf"; "$setup" >/dev/null 2>&1
 check_bad() { # ключ файл содержимое ожидаемое
     local good; good=$(cat "$etc/$2")
     printf '%s\n' "$3" >"$etc/$2"
@@ -68,6 +83,7 @@ check_bad BAD_KEY trunk.conf $'TRUNK_HOST=sip.example\nTRUNK_PASSWORD=Trunk~pass
 check_bad BAD_INBOUND trunk.conf $'TRUNK_HOST=sip.example\nTRUNK_PASSWORD=Trunk~pass!007\nTRUNK_USER=a\nTRUNK_NUMBER=123\nTRUNK_INBOUND=555' 'не найден'
 check_bad BAD_HOST trunk.conf $'TRUNK_HOST=sip.example;rm\nTRUNK_PASSWORD=Trunk~pass!007\nTRUNK_USER=a\nTRUNK_NUMBER=123' 'TRUNK_HOST'
 check_bad BAD_DAYS calls.conf 'RETENTION_DAYS=400' 'RETENTION_DAYS'
+check_bad BAD_LIVE calls.conf 'LIVE=yes' 'LIVE'
 if [ -f "$c/pjsip.conf" ] && grep -q "^password = $tpw\$" "$c/pjsip.conf"; then ok KEEP_OLD "после ошибок в файлах прежние настройки на месте"
 else bad KEEP_OLD "настройки пропали после --check"; fi
 ino=$(stat -c %i "$c")
@@ -164,11 +180,12 @@ if grep -q -e 'Assalomu' -e 'Здравствуйте' "$w/worker.log"; then bad
 
 # --- 4. уборка ----------------------------------------------------------------
 cd2=$w/clean; mkdir -p "$cd2/events"
-for x in 2026-10-28 2026-10-29 2026-08-30 2026-11-28; do mkdir -p "$cd2/$x/a"; : >"$cd2/events/$x.jsonl"; done
+for x in 2026-10-28 2026-10-29 2026-08-30 2026-11-28; do mkdir -p "$cd2/$x/a" "$cd2/live/$x"; : >"$cd2/events/$x.jsonl"; done
 mkdir -p "$cd2/other"
 DEVUZ_CALLS_DIR=$cd2 DEVUZ_PBX_CALLS_CONF=$w/none DEVUZ_TODAY=2026-11-28 "$clean" >/dev/null
-if [ "$(cd "$cd2" && ls | tr '\n' ' ')" = "2026-10-29 2026-11-28 events other " ] && [ "$(ls "$cd2/events" | tr '\n' ' ')" = "2026-10-29.jsonl 2026-11-28.jsonl " ]; then
-    ok CLEAN_30 "по умолчанию 30 дней: 28.10 и раньше удалены, 29.10 и сегодня — на месте, чужое не тронуто"
+if [ "$(cd "$cd2" && ls | tr '\n' ' ')" = "2026-10-29 2026-11-28 events live other " ] && [ "$(ls "$cd2/events" | tr '\n' ' ')" = "2026-10-29.jsonl 2026-11-28.jsonl " ] &&
+   [ "$(ls "$cd2/live" | tr '\n' ' ')" = "2026-10-29 2026-11-28 " ]; then
+    ok CLEAN_30 "по умолчанию 30 дней: 28.10 и раньше удалены (и реплики суфлёра), 29.10 и сегодня — на месте, чужое не тронуто"
 else bad CLEAN_30 "$(ls -R "$cd2")"; fi
 mkdir -p "$cd2/2026-08-30"; printf 'RETENTION_DAYS=90\n' >"$w/c90"
 DEVUZ_CALLS_DIR=$cd2 DEVUZ_PBX_CALLS_CONF=$w/c90 DEVUZ_TODAY=2026-11-28 "$clean" >/dev/null

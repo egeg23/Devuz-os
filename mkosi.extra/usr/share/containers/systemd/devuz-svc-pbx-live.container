@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Мост живого суфлёра (/usr/lib/devuz/pbx-live/bridge.js, договор v6): голос
+# идущего звонка из АТС (AudioSocket, только 127.0.0.1:9092) → «Ядро»
+# (живой поток, задача stt-live, токен pbx-live, приоритет live) → реплики
+# для «Офиса» в /var/lib/devuz/calls/live/<день>/<id>.jsonl.
+# Только Про и старше и только при LIVE=1 в /etc/devuz/pbx/calls.conf
+# (pbx-live-allowed); по умолчанию выключен.
+# Сеть хоста — ради петли: АТС (сеть хоста) стучится на 127.0.0.1; наружу
+# мост ничего не открывает и никуда не ходит (к «Ядру» — по сокету).
+[Unit]
+Description=DevUz: живой суфлёр звонков (голос → «Ядро» → «Офис»)
+Wants=devuz-images.service
+After=devuz-images.service devuz-box-class.service devuz-svc-core.service devuz-svc-pbx.service
+
+ConditionPathExists=|/etc/devuz/pbx/trunk.conf
+ConditionPathExists=|/etc/devuz/pbx/phones.conf
+
+[Container]
+ContainerName=devuz-pbx-live
+Image=ghcr.io/egeg23/devuz-node:22
+Pull=never
+Network=host
+Volume=/usr/lib/devuz/pbx-live:/app:ro
+Volume=/run/devuz/core:/run/devuz/core:ro
+Volume=/etc/devuz/pbx-live:/etc/devuz/pbx-live:ro
+Volume=/run/devuz/pbx-calls:/run/devuz/pbx-calls:ro
+Volume=/var/lib/devuz/calls/live:/var/lib/devuz/calls/live
+Volume=/var/lib/devuz/calls/events:/var/lib/devuz/calls/events
+Exec=node /app/bridge.js
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+
+[Service]
+ExecCondition=/usr/lib/devuz/pbx-live-allowed
+ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/calls/live /var/lib/devuz/calls/events /etc/devuz/pbx-live /run/devuz/core /run/devuz/pbx-calls
+ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/calls /var/lib/devuz/calls/live /etc/devuz/pbx-live
+Slice=devuz-tel.slice
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

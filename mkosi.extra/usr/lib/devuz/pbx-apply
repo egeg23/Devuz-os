@@ -7,17 +7,18 @@
 #  - не работает — запустить (на Лайт службы пропускаются сами);
 #  - ни транка, ни телефонов — остановить АТС (разбор записей доделывает
 #    очередь и тоже останавливается).
-# Разбор записей перезапускается: язык расшифровки мог поменяться.
+# Разбор записей перезапускается: язык расшифровки мог поменяться. Мост
+# живого суфлёра — по LIVE (договор v6).
 set -u
 etc=/etc/devuz/pbx
-pbx=devuz-svc-pbx.service calls=devuz-svc-pbx-calls.service
+pbx=devuz-svc-pbx.service calls=devuz-svc-pbx-calls.service live=devuz-svc-pbx-live.service
 # Пока применяем, «Офис» мог записать ещё раз — а пока эта служба работает,
 # путь (devuz-pbx-apply.path) второй раз её не запустит. Поэтому в конце
 # сверяем отметку apply и, если она новая, применяем снова.
 stamp() { stat -c %Y.%s "$etc/apply" 2>/dev/null; cat "$etc/apply" 2>/dev/null; }
 apply_once() {
 if [ ! -e "$etc/trunk.conf" ] && [ ! -e "$etc/phones.conf" ]; then
-    systemctl stop "$pbx" "$calls"
+    systemctl stop "$pbx" "$calls" "$live"
     rm -f /run/devuz/pbx/error
     echo "DEVUZ-PBX настроек нет — АТС остановлена"; return 0
 fi
@@ -31,6 +32,14 @@ else
 fi
 systemctl reset-failed "$calls" 2>/dev/null
 systemctl try-restart "$calls"; systemctl start "$calls"
+# Живой суфлёр: LIVE=1 — мост (пере)запущен, иначе остановлен; на Лайт и при
+# LIVE=0 мост и так пропускается (pbx-live-allowed).
+systemctl reset-failed "$live" 2>/dev/null
+if grep -qx 'LIVE=1' /run/devuz/pbx-calls/calls.env 2>/dev/null; then
+    systemctl try-restart "$live"; systemctl start "$live"
+else
+    systemctl stop "$live"
+fi
 }
 for i in 1 2 3 4 5; do
     before=$(stamp)

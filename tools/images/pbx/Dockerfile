@@ -22,6 +22,8 @@ RUN rm -f /etc/apt/sources.list.d/* \
  && apt-get -o Acquire::Retries=5 update \
  && apt-get install -y --no-install-recommends "asterisk=${ASTERISK}" "asterisk-modules=${ASTERISK}" curl jq \
  && dpkg-query -W -f='${Version}\n' asterisk | grep -qxF "${ASTERISK}" \
+ && for m in app_audiosocket res_audiosocket app_chanspy app_originate; do \
+      test -f "/usr/lib/x86_64-linux-gnu/asterisk/modules/$m.so" || { echo "нет модуля $m (живой суфлёр)"; exit 1; }; done \
  && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* \
            /usr/share/asterisk/sounds/* /etc/asterisk/* /var/lib/asterisk/* /var/spool/asterisk/*
 COPY entry /usr/local/bin/devuz-pbx
