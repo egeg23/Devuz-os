@@ -14,9 +14,11 @@
     в начавшейся паузе (там нужен счёт окончательному тексту);
   * фраза кончилась — окончательный текст по всей фразе: точность как у
     записи целиком (модель видит всю фразу);
-  * фраза длиннее `max_s` (10 с) режется по самому тихому месту последних
-    5 с: суфлёру нужен текст, а не монолог в конце, и окончательный текст
-    длинной фразы считается дольше (≈ длина / 4,5 на 4 ядрах).
+  * окончательный текст считается заранее, с первых ~0,2 с паузы: дошла
+    пауза до `pause` — он готов сразу; речь продолжилась — выбрасывается;
+  * фраза длиннее `max_s` (15 с) режется по самому тихому месту последних
+    5 с: суфлёру нужен текст, а не монолог в конце (резать короче — хуже
+    точность: замер stt-stream с 10 с дал русскому 6,0% вместо 3,3%).
 Время — секунды от начала потока (по отсчётам, а не по часам).
 """
 import time
@@ -33,12 +35,16 @@ class Session:
     События — словари: partial / final (см. server.py)."""
 
     def __init__(self, recognize, detector, sr=16000, pause=0.5, partial_s=0.64,
-                 max_s=10.0, preroll=0.3, min_speech=0.2, resample=None, clock=time.monotonic):
+                 max_s=15.0, preroll=0.3, min_speech=0.2, resample=None, clock=time.monotonic):
         if sr not in (8000, 16000):
             raise ValueError("частота потока — 8000 или 16000")
         self.recognize, self.vad, self.sr = recognize, detector, sr
         self.win = detector.window
         self.pause_w = max(1, int(round(pause * sr / self.win)))
+        # Окончательный текст считаем заранее — с первых ~0,2 с паузы: дошла
+        # пауза до pause — он готов сразу, речь продолжилась — выбрасываем.
+        self.spec_w = max(1, min(self.pause_w - 1, int(round(0.2 * sr / self.win))))
+        self.spec = None
         self.partial_n = int(partial_s * sr)
         self.max_n, self.pre_n = int(max_s * sr), int(preroll * sr)
         self.min_speech_w = max(1, int(round(min_speech * sr / self.win)))
@@ -80,11 +86,13 @@ class Session:
         x = self.buf[max(0, a):b]
         ev = None
         if self.speech_w >= self.min_speech_w and len(x):
-            text = self._text(x)
+            sp = self.spec
+            text = sp[2] if sp and sp[0] == self.utt_start and sp[1] == end_n else self._text(x)
             if text:
                 ev = {"type": "final", "id": self.n, "start": round(self.utt_start / self.sr, 2),
                       "end": round(end_n / self.sr, 2), "text": text}
                 self.finals += 1
+        self.spec = None
         self.n += 1 if ev or self.last_partial_text else 0
         self.in_speech = False
         self.speech_w = self.silence_w = 0
@@ -138,8 +146,14 @@ class Session:
                 self.speech_w += 1
                 self.silence_w = 0
                 self.last_speech_end = w_end
+                self.spec = None
             else:
                 self.silence_w += 1
+                if self.silence_w == self.spec_w and self.speech_w >= self.min_speech_w:
+                    end = self.last_speech_end
+                    tail = min(int(0.2 * self.sr), w_end - end)
+                    x = self.buf[self.utt_start - self.buf_at:end - self.buf_at + tail]
+                    self.spec = (self.utt_start, end, self._text(x) if len(x) else "")
             if self.silence_w >= self.pause_w:
                 ev = self._final(self.last_speech_end)
                 if ev:
@@ -165,8 +179,8 @@ class Session:
         # Тишина уже началась — промежуточный не считаем: скорее всего это
         # конец фразы, и счёт нужен окончательному тексту (замер stt-stream:
         # промежуточный перед самым концом удваивал задержку окончательного).
-        if self.in_speech and self.speech_w >= self.min_speech_w and self.silence_w == 0:
-            new = self.total - self.last_partial_at
+        if self.in_speech and self.speech_w >= self.min_speech_w and self.silence_w < self.spec_w:
+            new = self.last_speech_end - self.last_partial_at  # новой речи, не тишины
             if new >= max(self.partial_n, int(2.0 * self.cost * self.sr)):
                 ev = self._partial()
                 if ev:

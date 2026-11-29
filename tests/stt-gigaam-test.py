@@ -254,6 +254,20 @@ class Stream(unittest.TestCase):
         for a, b in zip(fin, fin[1:]):
             self.assertAlmostEqual(a["end"], b["start"], delta=0.05)
 
+    def test_final_ready_at_pause_start(self):
+        """Окончательный текст считается с начала паузы и не считается дважды;
+        речь продолжилась после короткой паузы — заготовка выброшена."""
+        x, _, _ = talk(SR, [("q", 0.5), ("s", 0.5), ("q", 1.0)])
+        _, ev, seen = self.run_session(SR, x)
+        self.assertEqual([e["type"] for e in ev], ["final"])
+        self.assertEqual(len(seen), 1)
+        x, _, ends = talk(SR, [("q", 0.5), ("s", 0.5), ("q", 0.3), ("s", 0.5), ("q", 1.0)])
+        _, ev, seen = self.run_session(SR, x)
+        fin = [e for e in ev if e["type"] == "final"]
+        self.assertEqual(len(fin), 1, ev)
+        self.assertLess(abs(fin[0]["end"] - ends[-1]), 0.15)
+        self.assertEqual(fin[0]["text"], f"фраза {seen[-1] / SR:.1f}")
+
     def test_slow_model_throttles_partials(self):
         """Распознавание медленнее речи — промежуточных меньше, поток не отстаёт."""
         x, _, _ = talk(SR, [("q", 0.5), ("s", 8.0), ("q", 1.0)])
