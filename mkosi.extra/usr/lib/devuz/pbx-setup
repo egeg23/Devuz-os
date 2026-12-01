@@ -343,7 +343,15 @@ exten => go,1,Set(DZ_LN=${FILTER(0-9,${CUT(DZ_LIVEID,-,3)})})
  same => n,Set(DZ_LU=${ARG1}${IF($["${DZ_LIVEDIR}" = "in"]?1:${IF($["${DZ_LIVEDIR}" = "out"]?2:3)})}${IF($[${LEN(${DZ_LN})} < 10]?0)}${LEN(${DZ_LN})})
  same => n,Set(DZ_LU=${DZ_LU}${FILTER(0-9,${CUT(DZ_LIVEID,-,1)}${CUT(DZ_LIVEID,-,2)})}${DZ_LN}00000000000000000000)
  same => n,Set(DZ_LU=${DZ_LU:0:8}-${DZ_LU:8:4}-${DZ_LU:12:4}-${DZ_LU:16:4}-${DZ_LU:20:12})
- same => n,Originate(Local/spy@devuz-live/n,exten,devuz-live,sock,1,10,v(__DZ_SPY=${CHANNEL}^__DZ_UUID=${DZ_LU}))
+; Внутренний номер голоса (v6.1) — из имени канала («PJSIP/101-0000002a»):
+; внутренний звонок — у каждого свой, входящий — ответивший, исходящий —
+; звонящий; канал оператора связи («PJSIP/devuz-trunk-…») номера не даёт.
+; Мосту — меткой /run/devuz-pbx-live/<UUID> до AudioSocket (только цифры).
+ same => n,Set(DZ_LX=${CUT(CHANNEL,/,2)})
+ same => n,Set(DZ_LX=${FILTER(0-9,${CUT(DZ_LX,-,1)})})
+ same => n,GotoIf($[${LEN(${DZ_LX})} != 3 | "${DZ_LX:0:1}" = "0"]?orig)
+ same => n,System(echo ${DZ_LX} >/run/devuz-pbx-live/${DZ_LU}.t && mv -f /run/devuz-pbx-live/${DZ_LU}.t /run/devuz-pbx-live/${DZ_LU})
+ same => n(orig),Originate(Local/spy@devuz-live/n,exten,devuz-live,sock,1,10,v(__DZ_SPY=${CHANNEL}^__DZ_UUID=${DZ_LU}))
  same => n(skip),Return()
 exten => sock,1,AudioSocket(${DZ_UUID},127.0.0.1:9092)
  same => n,Hangup()

@@ -10,6 +10,12 @@
 //    (uuidInfo); дальше 0x10 — 20 мс звука, PCM s16le 8 кГц; 0x00 — отбой.
 //    Голос снимает ChanSpy (только то, что говорит этот канал) — сам звонок
 //    мост не трогает и ничего в него не шлёт.
+//  * Внутренний номер (договор v6.1): план набора перед AudioSocket кладёт
+//    метку /run/devuz/pbx-live/<UUID> с номером телефона этого голоса
+//    (100–999; голос оператора связи — без метки). Мост читает её и
+//    удаляет; номер идёт полем ext в каждую реплику голоса и в событие
+//    «live» (exts — все номера звонка; новый номер — событие ещё раз).
+//    Метки нет — поля нет, как в v6.
 //  * В «Ядро» — по сокету /run/devuz/core/core.sock своим токеном
 //    (/etc/devuz/pbx-live/core-token, задача stt-live, приоритет live).
 //  * Реплики — /var/lib/devuz/calls/live/<ГГГГ-ММ-ДД>/<id>.jsonl, строка на
@@ -63,6 +69,24 @@ function frames() {
   };
 }
 
+// Метка внутреннего номера голоса: читаем один раз и удаляем. Старые метки
+// (голос так и не пришёл) убираются тут же — через час.
+const EXT = /^[1-9][0-9]{2}$/;
+function takeExt(marks, uuid) {
+  let ext = null;
+  const f = path.join(marks, uuid);
+  try { const v = fs.readFileSync(f, "utf8").trim(); if (EXT.test(v)) ext = v; } catch {}
+  try { fs.unlinkSync(f); } catch {}
+  try {
+    const old = Date.now() - 3600e3;
+    for (const n of fs.readdirSync(marks)) {
+      const g = path.join(marks, n);
+      try { if (fs.statSync(g).mtimeMs < old) fs.unlinkSync(g); } catch {}
+    }
+  } catch {}
+  return ext;
+}
+
 function readLang(envFile) {
   try {
     const m = /^STT_LANGUAGE=(auto|ru|uz|en)$/m.exec(fs.readFileSync(envFile, "utf8"));
@@ -85,9 +109,18 @@ function bridge(opts) {
   const o = {
     port: 9092, host: "127.0.0.1", coreSocket: "/run/devuz/core/core.sock",
     tokenFile: "/etc/devuz/pbx-live/core-token", calls: "/var/lib/devuz/calls",
-    envFile: "/run/devuz/pbx-calls/calls.env", log: (...a) => console.log("DEVUZ-PBX-LIVE", ...a), ...opts,
+    envFile: "/run/devuz/pbx-calls/calls.env", marks: "/run/devuz/pbx-live", log: (...a) => console.log("DEVUZ-PBX-LIVE", ...a), ...opts,
   };
   const append = (file, obj) => fs.appendFileSync(file, JSON.stringify(obj) + "\n", { mode: 0o600 });
+  // Номера звонка, о которых «Офис» уже знает: id → { exts, voices }.
+  const known = new Map();
+  const liveEvent = (info, at) => {
+    const k = known.get(info.id);
+    const ev = { event: "live", id: info.id, date: info.date, path: `live/${info.date}/${info.id}.jsonl`, at };
+    if (k && k.exts.length) Object.assign(ev, { ext: k.exts[0], exts: [...k.exts] });
+    fs.mkdirSync(path.join(o.calls, "events"), { recursive: true, mode: 0o700 });
+    append(path.join(o.calls, "events", `${info.date}.jsonl`), ev);
+  };
 
   function onConn(sock) {
     const parse = frames();
@@ -95,22 +128,32 @@ function bridge(opts) {
     const finish = (why) => {
       if (ended) return; ended = true;
       if (up && !up.destroyed) up.end();
+      if (info) {
+        const k = known.get(info.id);
+        if (k && --k.voices <= 0) known.delete(info.id);
+      }
       if (info) o.log(`звонок ${info.id} голос ${info.role}: ${(bytes / 16000).toFixed(1)} с звука, фраз ${finals} (${why})`);
     };
     const start = (uuid) => {
       info = uuidInfo(uuid);
       if (!info) { o.log("ERROR чужой UUID — соединение закрыто"); return sock.destroy(); }
       info.role = roleOf(info.direction, info.side);
+      info.ext = takeExt(o.marks, uuid);
       t0 = new Date();
+      let k = known.get(info.id);
+      if (!k) known.set(info.id, k = { exts: [], voices: 0 });
+      k.voices++;
+      const newExt = !!info.ext && !k.exts.includes(info.ext);
+      if (newExt) k.exts.push(info.ext);
       const dir = path.join(o.calls, "live", info.date);
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       file = path.join(dir, `${info.id}.jsonl`);
       let first = false;
       try { fs.closeSync(fs.openSync(file, "wx", 0o600)); first = true; } catch {} // первый голос звонка
-      if (first) {
-        fs.mkdirSync(path.join(o.calls, "events"), { recursive: true, mode: 0o700 });
-        append(path.join(o.calls, "events", `${info.date}.jsonl`),
-          { event: "live", id: info.id, date: info.date, path: `live/${info.date}/${info.id}.jsonl`, at: t0.toISOString() });
+      // Событие — при первом голосе звонка и ещё раз, когда пришёл голос с
+      // новым внутренним номером (входящий: ответил телефон).
+      if (first || newExt) {
+        try { liveEvent(info, t0.toISOString()); } catch (e) { o.log("ERROR запись события:", e.message); }
       }
       let token = "";
       try { token = fs.readFileSync(o.tokenFile, "utf8").trim(); } catch {}
@@ -129,7 +172,7 @@ function bridge(opts) {
               continue;
             }
             if (ev.type === "final") finals++;
-            const rec = { event: "live", kind: ev.type, id: info.id, speaker: info.role, n: ev.id, t0: t0.toISOString(), start: ev.start };
+            const rec = { event: "live", kind: ev.type, id: info.id, speaker: info.role, ...(info.ext ? { ext: info.ext } : {}), n: ev.id, t0: t0.toISOString(), start: ev.start };
             if (ev.type === "final") Object.assign(rec, { end: ev.end, language: ev.language ?? null, model: ev.model, ...(ev.detected ? { detected: ev.detected } : {}) });
             rec.text = ev.text;
             rec.at = new Date().toISOString();
@@ -157,7 +200,7 @@ function bridge(opts) {
   return new Promise((ok) => srv.listen(o.port, o.host, () => { o.log(`слушаю ${o.host}:${srv.address().port}`); ok(srv); }));
 }
 
-module.exports = { uuidInfo, roleOf, uuidText, frames, bridge, KIND };
+module.exports = { uuidInfo, roleOf, uuidText, frames, bridge, takeExt, KIND };
 
 if (require.main === module) {
   bridge({ port: Number(process.env.LIVE_PORT) || 9092 });

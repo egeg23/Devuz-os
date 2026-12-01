@@ -20,6 +20,7 @@
 
 ## Передача (04.11) — с чего начать следующей сессии
 
+- 01.12: договор v6.1 (ветка `claude/pbx-live-ext`): внутренний номер (`ext`, `exts`) в живых репликах и событии `live` — план набора кладёт метку `/run/devuz/pbx-live/<UUID>`, мост читает и удаляет; в ВМ — `LIVE_EXT_IN` (ответил 101) и `LIVE_EXT_INTERNAL` (101 → 102).
 - 29.11: шаг 4 плана звонков — живой суфлёр (ветка `claude/stt-stream`): поток речи в службе GigaAM (псевдопоток + Silero VAD), вход `/v1/audio/stream` в «Ядре» (задача `stt-live`), мост АТС `devuz-svc-pbx-live` (ChanSpy + AudioSocket), договор v6. Дальше — экраны звонков и подсказки суфлёра в «Офисе».
 - 28.11: телефония, шаг 1 (ветка `claude/telephony`): АТС `devuz-svc-pbx`, записи и расшифровка звонков, договор v5. Дальше по плану звонков — живой суфлёр (потоковое распознавание во время звонка) и экраны звонков в «Офисе».
 
@@ -162,13 +163,22 @@
     `/var/lib/devuz/calls/live/<день>/<id>.jsonl` + событие `live`.
     `pbx-live-allowed`: Про и старше и LIVE=1; `pbx-apply` запускает или
     гасит мост, LIVE=0 отзывает токен. Уборка — как записей.
+  - **Внутренний номер (v6.1, 01.12)**: в контексте `devuz-live` номер берётся
+    из имени канала (`PJSIP/101-…`; канал транка номера не даёт) и до
+    `Originate` пишется `System(echo … > /run/devuz-pbx-live/<UUID>.t && mv …)`
+    — метка на голос в `/run/devuz/pbx-live` (0700, смонтирована в обе
+    службы). Мост (`takeExt`) читает её и удаляет, метки старше часа
+    убирает; `ext` — в репликах голоса, событие `live` — `ext`/`exts`,
+    повтор события, когда пришёл голос с новым номером. В UUID номер не
+    влез: после 18 цифр времени и номера звонка (UNIQUEID 11–14 цифр) места
+    почти нет.
   - **Проверки**: `tests/stt-gigaam-test.py` (поток, нарезка по VAD,
     приоритет), `tests/core-stream.test.js`, `tests/pbx-live.test.js`,
     `tests/pbx-test.sh` (LIVE в плане набора), образ на раннере (поток
     `live16k.raw`), в ВМ — `stt-gigaam-test` (VAD, STREAM_LIVE, STREAM_FINAL
     с задержками; клиент — `stt-live-client.js` в контейнере Node) и
     `pbx-test` (LIVE_LITE_SKIP, LIVE_UP, LIVE_CALL — настоящий звонок через
-    ChanSpy/AudioSocket, LIVE_CORE, LIVE_OFF).
+    ChanSpy/AudioSocket, LIVE_EXT_IN, LIVE_EXT_INTERNAL, LIVE_CORE, LIVE_OFF).
 - Телефония (28.11, первый шаг плана звонков, договор v5): АТС в коробке.
   - **Службы** — `devuz-svc-pbx` (Asterisk 22 LTS, `tools/images/pbx`,
     подписанный образ в `/usr`; Debian 13 Asterisk не везёт — основа sid по
