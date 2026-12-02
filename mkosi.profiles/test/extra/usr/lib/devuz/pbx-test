@@ -20,7 +20,9 @@
 #     входящий звонок — голоса через ChanSpy и AudioSocket в мост, оттуда
 #     в «Ядро» (stt-live; whisper потока не умеет — «Ядро» режет по паузам
 #     само), реплики по ролям в live/<день>/<id>.jsonl и событие «live»;
-#     LIVE=0 — мост остановлен, токен отозван; на Лайт мост не запускается.
+#     LIVE=0 — мост остановлен, токен отозван; на Лайт мост не запускается;
+#     v6.1 — внутренний номер (ext): у ответившего на входящий (101), во
+#     внутреннем 101 → 102 — у каждой стороны свой, в событии — exts.
 # Потом — обычная самопроверка.
 set -u
 export LC_ALL=C.UTF-8
@@ -335,6 +337,38 @@ if [ -n "$lf" ] && printf '%s' "$opl" | grep -qiE 'завтр|совещ|про�
 else
     say "ERROR живой суфлёр в звонке: файл «$lf», оператор «${opl:-}», $(head -c 400 "${lf:-/dev/null}" 2>&1)"
     journalctl -b -u "$lv" --no-pager -o cat -n 30; podman logs --tail 20 devuz-pbx 2>&1 | grep -iE 'audiosocket|chanspy|originate' | head; fail=1
+fi
+# v6.1: внутренний номер — у голоса ответившего (101), у клиента нет;
+# событие «live» по звонку несёт ext и exts.
+lext() { # файл реплик роль → номера через пробел («-» — без номера)
+    spkl "$1" "select(.speaker==\"$2\") | (.ext // \"-\")" | sort -u | tr '\n' ' '
+}
+evexts() { grep -h "\"event\":\"live\",\"id\":\"$1\"" "$calls"/events/*.jsonl 2>/dev/null | grep -o '"exts":\[[^]]*\]' | tail -n1; }
+if [ -n "$lf" ]; then opx=$(lext "$lf" operator); clx=$(lext "$lf" client); evx=$(evexts "${ids% }"); fi
+if [ -n "$lf" ] && [ "${opx:-}" = "101 " ] && { [ -z "${clx:-}" ] || [ "$clx" = "- " ]; } && [ "${evx:-}" = '"exts":["101"]' ] &&
+   grep -h "\"event\":\"live\",\"id\":\"${ids% }\"" "$calls"/events/*.jsonl | grep -q '"ext":"101"'; then
+    say "LIVE_EXT_IN ok: входящий — реплики ответившего с ext 101, у клиента номера нет; событие «live»: ${evx}"
+else
+    say "ERROR ext входящего: оператор «${opx:-}», клиент «${clx:-}», событие «${evx:-}», $(grep -h "\"event\":\"live\"" "$calls"/events/*.jsonl 2>/dev/null | tail -n3 | tr '\n' ' ')"
+    ls -la /run/devuz/pbx-live 2>&1 | head; fail=1
+fi
+# Внутренний 101 → 102 при живом суфлёре: у каждой стороны свой номер.
+fast 'channel originate PJSIP/102@ph101 extension talk@fake-out' >/dev/null
+li=""
+for i in $(seq 120); do
+    li=$(ls -t "$calls"/live/*/*.jsonl 2>/dev/null | head -n1)
+    [ -n "$li" ] && [ "$li" != "$lf" ] && grep -q '"speaker":"callee"' "$li" && grep -q '"kind":"final"' "$li" && break
+    sleep 1
+done
+if [ -n "$li" ] && [ "$li" != "$lf" ]; then
+    iid=$(spkl "$li" '.id' | sort -u | tr -d '\n'); cex=$(lext "$li" callee); crx=$(lext "$li" caller); iex=$(evexts "$iid")
+fi
+if [ -n "$li" ] && [ "$li" != "$lf" ] && [ "${cex:-}" = "102 " ] && { [ -z "${crx:-}" ] || [ "$crx" = "101 " ]; } && [ "${iex:-}" = '"exts":["101","102"]' ] &&
+   [ -z "$(ls -A /run/devuz/pbx-live 2>/dev/null)" ]; then
+    say "LIVE_EXT_INTERNAL ok: внутренний 101 → 102 — ответивший с ext 102, звонящий «${crx:-нет реплик}»; событие «live»: ${iex}; метки прочитаны и убраны"
+else
+    say "ERROR ext внутреннего: файл «${li:-}», ответивший «${cex:-}», звонящий «${crx:-}», событие «${iex:-}», метки «$(ls -A /run/devuz/pbx-live 2>&1 | tr '\n' ' ')»"
+    head -c 600 "${li:-/dev/null}" 2>&1; podman logs --tail 30 devuz-pbx 2>&1 | grep -iE 'system|devuz-live|audiosocket' | head; fail=1
 fi
 u=$(grep -h '"app":"pbx-live"' /var/lib/devuz/core/usage-*.jsonl 2>/dev/null | grep '"stream":true' | tail -n1)
 if [[ "$u" == *'"prio":"live"'* ]] && [[ "$u" == *'"task":"stt-live"'* ]]; then

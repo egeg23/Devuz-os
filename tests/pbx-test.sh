@@ -63,8 +63,10 @@ if [ "$rc" = 0 ] && grep -q '^\[devuz-live\]$' "$c/extensions.conf" && grep -q '
    grep -q '^ same => n,Dial(PJSIP/${EXTEN}@devuz-trunk,120,U(devuz-live-tx))$' "$c/extensions.conf" &&
    grep -q '^exten => sock,1,AudioSocket(${DZ_UUID},127.0.0.1:9092)$' "$c/extensions.conf" &&
    grep -q '^ same => n,ChanSpy(${DZ_SPY},qosE)$' "$c/extensions.conf" &&
+   grep -q '^ same => n,Set(DZ_LX=${CUT(CHANNEL,/,2)})$' "$c/extensions.conf" &&
+   grep -qF ' same => n,System(echo ${DZ_LX} >/run/devuz-pbx-live/${DZ_LU}.t && mv -f /run/devuz-pbx-live/${DZ_LU}.t /run/devuz-pbx-live/${DZ_LU})' "$c/extensions.conf" &&
    grep -q '^load => app_audiosocket.so$' "$c/modules.conf" && grep -q '^LIVE=1$' "$w/crun/calls.env"; then
-    ok LIVE_ON "LIVE=1: голос звонящего — сразу, ответившего — после ответа (U), AudioSocket только на 127.0.0.1:9092"
+    ok LIVE_ON "LIVE=1: голос звонящего — сразу, ответившего — после ответа (U), AudioSocket только на 127.0.0.1:9092, внутренний номер голоса — меткой мосту (v6.1)"
 else bad LIVE_ON "код $rc, «$out», $(grep -n -i live "$c/extensions.conf" | head -5)"; fi
 printf 'RETENTION_DAYS=90\n' >"$etc/calls.conf"; "$setup" >/dev/null 2>&1
 check_bad() { # ключ файл содержимое ожидаемое

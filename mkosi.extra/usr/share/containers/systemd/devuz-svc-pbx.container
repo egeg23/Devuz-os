@@ -30,6 +30,8 @@ Network=host
 Volume=/run/devuz/pbx/conf:/etc/asterisk:ro
 Volume=/var/lib/devuz/pbx/state:/var/lib/devuz-pbx
 Volume=/var/lib/devuz/pbx/spool:/var/spool/devuz-pbx
+# Метки внутренних номеров для моста суфлёра (v6.1, только цифры).
+Volume=/run/devuz/pbx-live:/run/devuz-pbx-live
 # Часы коробки (Ташкент): номер звонка — местное время, как и папка дня.
 Volume=/etc/localtime:/etc/localtime:ro
 DropCapability=all
@@ -45,8 +47,8 @@ PodmanArgs=--oom-score-adj=-800
 
 [Service]
 ExecCondition=/usr/lib/devuz/pbx-allowed
-ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls
-ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/pbx /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls
+ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls /run/devuz/pbx-live
+ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/pbx /var/lib/devuz/pbx/state /var/lib/devuz/pbx/spool /var/lib/devuz/calls /run/devuz/pbx-live
 ExecStartPre=/usr/lib/devuz/pbx-setup
 ExecReload=/usr/lib/devuz/pbx-setup
 ExecReload=/usr/bin/podman exec devuz-pbx asterisk -rx "core reload"
