@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Заводская запись, серийный номер и имя коробки в сети офиса.
+#
+# 1. Заводская запись /etc/devuz/factory.json — {"class","serial","model"}.
+#    Её пишет установщик на заводе (devuz-install) в раздел EFI, в
+#    devuz/factory.json: root коробки создаётся только при первой загрузке, и
+#    на заводе писать её больше некуда. Здесь, пока /etc/devuz/factory.json
+#    нет, переносим её в /etc — один раз, строго проверив каждое поле
+#    (раздел EFI не подписан: после первой загрузки правка в нём ничего не
+#    меняет). Класс из неё главнее железа (box-class).
+# 2. Серийный номер: из заводской записи, иначе DMI product_serial (кроме
+#    заглушек вроде «To be filled by O.E.M.»), иначе нет.
+# 3. Имя: devuz-<серийный: строчные латинские буквы и цифры, до 20 знаков>;
+#    серийного нет — devuz-<первые 8 знаков machine-id>. Пишется в
+#    /etc/hostname, только если там стоит заводское «devuz» (имя, которое
+#    задал владелец, не трогаем), и ставится сразу — до systemd-resolved,
+#    который объявляет его в сети офиса (mDNS: <имя>.local).
+# 4. Для служб: /run/devuz/box/name, name.env (DEVUZ_NAME= — Caddy выписывает
+#    сертификат на это имя) и id.json (имя, серийный, модель, откуда).
+# Скрипт не падает: что не вышло — пишет строку и берёт запасное.
+# DEVUZ_SYSFS, DEVUZ_ETC, DEVUZ_RUN, DEVUZ_ESP, DEVUZ_NOSET — для проверки на
+# раннере (tests/box-id.sh).
+set -u
+SYS=${DEVUZ_SYSFS:-/sys}
+ETC=${DEVUZ_ETC:-/etc}
+RUN=${DEVUZ_RUN:-/run}
+say() { echo "DEVUZ-NAME $*"; }
+classes=" lite pro premium jarvis jarvis-max "
+fj=$ETC/devuz/factory.json
+
+field() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" 2>/dev/null | head -n1; }
+junk() { case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+    ''|*'to be filled'*|*default*|*'system serial'*|none|0|00000000|0123456789|*'not specified'*|*'o.e.m'*|*'not applicable'*) return 0 ;; esac
+    return 1; }
+
+# 1. Перенос заводской записи с раздела EFI.
+if [ ! -e "$fj" ]; then
+    src=""
+    for e in ${DEVUZ_ESP:-/efi /boot}; do
+        [ -f "$e/devuz/factory.json" ] && { src=$e/devuz/factory.json; break; }
+    done
+    if [ -n "$src" ]; then
+        if [ "$(stat -c %s "$src")" -gt 1024 ]; then
+            say "ERROR заводская запись $src больше 1 КБ — не беру"
+        else
+            c=$(field class "$src"); s=$(field serial "$src"); m=$(field model "$src")
+            okc=1; [ -z "$c" ] || [[ "$classes" == *" $c "* ]] || okc=0
+            if [ "$okc" = 1 ] && [[ "$s" =~ ^[A-Za-z0-9._-]{0,64}$ ]] && [[ "$m" =~ ^[A-Za-z0-9\ ._+()-]{0,64}$ ]]; then
+                mkdir -p "$ETC/devuz"
+                printf '{"class":"%s","serial":"%s","model":"%s"}\n' "$c" "$s" "$m" >"$fj.new" && chmod 644 "$fj.new" && mv "$fj.new" "$fj"
+                say "заводская запись перенесена: класс ${c:-—}, серийный ${s:-—}, модель ${m:-—}"
+            else
+                say "ERROR заводская запись $src: поле не по правилам (класс «$c») — не беру"
+            fi
+        fi
+    fi
+fi
+
+# 2. Серийный номер.
+serial=$(field serial "$fj"); model=$(field model "$fj"); from=factory
+if [ -z "$serial" ]; then
+    serial=$(tr -d '\000\n' 2>/dev/null <"$SYS/class/dmi/id/product_serial" | head -c 64); from=dmi
+    junk "$serial" && serial=""
+fi
+[ -n "$model" ] || model=$(tr -d '\000\n' 2>/dev/null <"$SYS/class/dmi/id/product_name" | head -c 64)
+
+# 3. Имя.
+id=$(printf '%s' "$serial" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | head -c 20)
+if [ -z "$id" ]; then
+    id=$(tr -cd 'a-f0-9' 2>/dev/null <"$ETC/machine-id" | head -c 8); from=machine-id
+    [ -n "$id" ] || { id=unnamed; from=none; }
+fi
+name=devuz-$id
+cur=$(tr -d ' \n' 2>/dev/null <"$ETC/hostname")
+if [ -z "$cur" ] || [ "$cur" = devuz ]; then
+    printf '%s\n' "$name" >"$ETC/hostname.new" && mv "$ETC/hostname.new" "$ETC/hostname"
+else
+    # Имя задал владелец — оно и есть имя коробки (если оно годно для сети).
+    [[ "$cur" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] && { name=$cur; from=owner; }
+fi
+[ -n "${DEVUZ_NOSET:-}" ] || hostname "$name" 2>/dev/null || say "ERROR не поставить имя $name"
+
+# 4. Для служб.
+mkdir -p "$RUN/devuz/box"
+esc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/[\\"]/\\&/g'; }
+printf '%s\n' "$name" >"$RUN/devuz/box/name.new" && mv "$RUN/devuz/box/name.new" "$RUN/devuz/box/name"
+printf 'DEVUZ_NAME=%s\n' "$name" >"$RUN/devuz/box/name.env.new" && mv "$RUN/devuz/box/name.env.new" "$RUN/devuz/box/name.env"
+printf '{"name":"%s","serial":"%s","model":"%s","source":"%s"}\n' "$name" "$(esc "$serial")" "$(esc "$model")" "$from" >"$RUN/devuz/box/id.json.new" \
+    && mv "$RUN/devuz/box/id.json.new" "$RUN/devuz/box/id.json"
+say "имя коробки $name.local (из: $from)"
+exit 0

@@ -17,6 +17,7 @@ enable devuz-status.timer
 enable devuz-pbx-clean.timer
 enable devuz-pbx-apply.path
 enable devuz-box-class.service
+enable devuz-box-id.service
 # Память видеоядру AMD (GTT) — до загрузки amdgpu.
 enable devuz-gpu-memory.service
 # ИБП: своя служба devuz-ups (NUT с настройками в /run). Юниты пакета NUT

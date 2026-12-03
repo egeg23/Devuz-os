@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Объявление «Офиса» в сети офиса (DNS-SD поверх mDNS, systemd-resolved):
+# ПК и телефоны находят коробку в списке сервисов как «DevUz Box <имя>».
+[Service]
+Name=DevUz Box %H
+Type=_https._tcp
+Port=443

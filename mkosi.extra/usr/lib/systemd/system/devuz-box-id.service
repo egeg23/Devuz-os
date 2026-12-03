@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Заводская запись, серийный номер и имя коробки (devuz-<серийный>.local) —
+# до службы имён (mDNS), сети и класса коробки. Подробности — в скрипте.
+[Unit]
+Description=DevUz: имя коробки и заводская запись
+DefaultDependencies=no
+After=local-fs.target devuz-factory-etc.service systemd-machine-id-commit.service
+Before=systemd-resolved.service systemd-networkd.service systemd-hostnamed.service devuz-box-class.service sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/devuz/box-id
+StandardOutput=journal+console
+
+[Install]
+WantedBy=sysinit.target

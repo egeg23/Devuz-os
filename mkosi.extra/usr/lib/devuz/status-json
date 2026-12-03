@@ -79,8 +79,9 @@ if [ -e $pe/trunk.conf ] || [ -e $pe/phones.conf ]; then
         "$pst" "$cst" "$trunk" "${calls24:-0}" "${rec_mb:-0}" "${free_mb:-0}" "${days:-30}" "$(esc "$perr")")
 fi
 
-printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d,"accel":"%s"},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s,"pbx":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "${IMAGE_VERSION:-unknown}")" "$up" "$(esc "$class")" "$(head -c 12 /etc/machine-id)" \
+printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","name":"%s","serial":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d,"accel":"%s"},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s,"pbx":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "${IMAGE_VERSION:-unknown}")" "$up" "$(esc "$class")" "$(head -c 12 /etc/machine-id)" "$(esc "$(cat /run/devuz/box/name 2>/dev/null)")" \
+    "$(esc "$(sed -n 's/.*"serial":"\([^"]*\)".*/\1/p' /run/devuz/box/id.json 2>/dev/null)")" \
     "$threads" "$load" "$mem_total" "$((mem_total - mem_avail))" "$disk_total" "$disk_used" "$(esc "$model")" "${model_mb:-0}" "${accel:-cpu}" \
     "$svc" "$backup" "$(esc "$tunnel")" "$(esc "$url")" "$(esc "$support")" "$power" "$pbx" >"$out/box.json.new"
 chmod 644 "$out/box.json.new"

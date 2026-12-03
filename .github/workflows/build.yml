@@ -119,8 +119,10 @@ jobs:
       - name: Очередь «Ядра» — старение приоритета (секунды)
         run: node --test tests/core-queue.test.js
 
-      - name: Класс коробки, видеоядро AMD и память ему (секунды)
-        run: tests/box-class.sh
+      - name: Класс коробки, видеоядро AMD и память ему, имя коробки (секунды)
+        run: |
+          tests/box-class.sh
+          tests/box-id.sh
 
       - name: Модели — защита от отката и подмена через .new (секунды)
         run: tests/models-safe.sh
