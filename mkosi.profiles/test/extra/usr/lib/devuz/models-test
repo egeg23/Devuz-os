@@ -31,6 +31,25 @@ else
     say "ERROR сервер модели не поднялся:"; journalctl -b -u devuz-llm-verify -u "$llm" --no-pager -n 40; fail=1
 fi
 
+# 1а. Путь счёта: в ВМ видеоядра нет — класс решил «процессор», работает
+#     devuz-svc-llm без видеоустройств, близнец на видеоядре пропускается
+#     (ExecCondition), память видеоядру (GTT) не настраивается.
+acc=$(sed -n 's/.*"accel":"\([a-z]*\)".*/\1/p' /run/devuz/box/box.json)
+gpu=$(sed -n 's/.*"gpu":"\([a-z]*\)".*/\1/p' /run/devuz/box/box.json)
+systemctl start devuz-svc-llm-vulkan.service 2>/dev/null
+vres=$(systemctl show -p Result --value devuz-svc-llm-vulkan.service)
+devs=$(podman exec devuz-llm sh -c 'ls /dev/dri 2>/dev/null | wc -l' 2>/dev/null)
+gm=$(journalctl -b -u devuz-gpu-memory --no-pager -o cat | grep -m1 'DEVUZ-GPU')
+if [ "$acc" = cpu ] && [ "$gpu" = none ] && systemctl is-active --quiet "$llm" && ! systemctl is-active --quiet devuz-svc-llm-vulkan.service &&
+   [ "$vres" = exec-condition ] && [ "$devs" = 0 ] && [ ! -e /run/modprobe.d/devuz-amd-gtt.conf ] && [[ "$gm" == *"видеоядра AMD нет"* ]]; then
+    say "ACCEL_CPU ok: видеоядра нет — процессор; vulkan-служба пропущена ($vres), /dev/dri в контейнере нет, GTT не трогали"
+else
+    say "ERROR путь счёта: accel=$acc gpu=$gpu vulkan=$vres dri=$devs gtt=$(cat /run/modprobe.d/devuz-amd-gtt.conf 2>&1 | head -c 100) «$gm»"; fail=1
+fi
+if journalctl -b -u "$llm" --no-pager -o cat | grep -qi 'no usable GPU\|ggml_vulkan: Found'; then
+    say "ERROR сервер модели искал видеоядро на пути «процессор»"; fail=1
+fi
+
 # 2. Ответ настоящей модели через «Ядро».
 tok=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 mkdir -p /etc/devuz/core/apps.d

@@ -17,6 +17,7 @@ mem_total=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
 mem_avail=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
 read -r disk_total disk_used < <(df -B1M --output=size,used /var | tail -n1)
 class=$(sed -n 's/.*"class":"\([a-z-]*\)".*/\1/p' /run/devuz/box/box.json 2>/dev/null)
+accel=$(sed -n 's/.*"accel":"\([a-z]*\)".*/\1/p' /run/devuz/box/box.json 2>/dev/null)
 model=$( { tr -cd "A-Za-z0-9._-" </etc/devuz/llm-model; } 2>/dev/null | head -c 80)
 model_mb=0
 [ -n "$model" ] && [ -d "/var/lib/devuz/models/$model" ] && model_mb=$(du -sm "/var/lib/devuz/models/$model" 2>/dev/null | cut -f1)
@@ -26,6 +27,8 @@ for u in caddy core llm stt office postgres cloudflared tailscale; do
     unit=devuz-svc-$u.service
     # Речь — служба того движка, что нужен модели (whisper | gigaam, по format:).
     [ "$u" = stt ] && [ "$(/usr/lib/devuz/stt-engine)" = gigaam ] && unit=devuz-svc-stt-gigaam.service
+    # Модель — служба того пути, что выбран для коробки (процессор | видеоядро).
+    [ "$u" = llm ] && [ "$accel" = vulkan ] && unit=devuz-svc-llm-vulkan.service
     st=$(systemctl is-active "$unit" 2>/dev/null); st=${st:-inactive}
     svc="$svc${svc:+,}\"$u\":\"$st\""
 done
@@ -76,9 +79,9 @@ if [ -e $pe/trunk.conf ] || [ -e $pe/phones.conf ]; then
         "$pst" "$cst" "$trunk" "${calls24:-0}" "${rec_mb:-0}" "${free_mb:-0}" "${days:-30}" "$(esc "$perr")")
 fi
 
-printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s,"pbx":%s}\n' \
+printf '{"at":"%s","version":"%s","uptime_s":%d,"class":"%s","box_id":"%s","cpu":{"threads":%d,"load1":%s},"mem":{"total_mb":%d,"used_mb":%d},"disk":{"total_mb":%d,"used_mb":%d},"model":{"name":"%s","size_mb":%d,"accel":"%s"},"services":{%s},"backup":%s,"tunnel":{"state":"%s","url":"%s"},"support":"%s","power":%s,"pbx":%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "${IMAGE_VERSION:-unknown}")" "$up" "$(esc "$class")" "$(head -c 12 /etc/machine-id)" \
-    "$threads" "$load" "$mem_total" "$((mem_total - mem_avail))" "$disk_total" "$disk_used" "$(esc "$model")" "${model_mb:-0}" \
+    "$threads" "$load" "$mem_total" "$((mem_total - mem_avail))" "$disk_total" "$disk_used" "$(esc "$model")" "${model_mb:-0}" "${accel:-cpu}" \
     "$svc" "$backup" "$(esc "$tunnel")" "$(esc "$url")" "$(esc "$support")" "$power" "$pbx" >"$out/box.json.new"
 chmod 644 "$out/box.json.new"
 mv "$out/box.json.new" "$out/box.json"
