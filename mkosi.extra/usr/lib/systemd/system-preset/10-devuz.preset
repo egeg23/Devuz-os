@@ -50,6 +50,9 @@ disable podman-restart.service
 disable netavark-dhcp-proxy.socket
 disable netavark-dhcp-proxy.service
 disable dpkg-db-backup.timer
+# smartmontools ставится ради devuz-hw-check; своя служба слежения не нужна.
+disable smartd.service
+disable smartmontools.service
 # Свой файрвол — devuz-firewall; nftables.service из пакета читает /etc и
 # начинает с «flush ruleset» — стёр бы и наши правила, и правила Tailscale.
 disable nftables.service

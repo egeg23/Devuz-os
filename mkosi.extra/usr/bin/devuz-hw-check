@@ -1,0 +1,272 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Проверка железа коробки: что приехало, всё ли видно системе и всё ли живо.
+# Для завода (перед записью образа и после неё), для пилота и для поддержки.
+#
+#   devuz-hw-check [--out ФАЙЛ] [--no-bench] [--speech ФАЙЛ.wav]
+#
+# Смотрит: коробку (DMI, серийный номер, класс), процессор, память, NVMe
+# (модель, здоровье SMART, место), сеть (интерфейсы, линк, есть ли Wi-Fi),
+# видеоядро (AMD, драйвер amdgpu, видит ли его Vulkan, сколько памяти ему
+# дано), TPM 2.0 (есть ли, PCR 0 и 7), Secure Boot (включён / режим
+# настройки), температуру и, если модель и речь уже стоят, — их скорость.
+#
+# Пишет понятную таблицу OK / WARN / FAIL и отчёт JSON в
+# /var/lib/devuz/hw-report.json (или --out). Ничего не настраивает и не
+# меняет: только читает /sys, /proc, SMART и переменные EFI; замер скорости —
+# обычный запрос к уже запущенной модели; проверка Vulkan — одноразовый
+# контейнер из образа модели без сети.
+# Код выхода: 0 — FAIL нет, 1 — есть FAIL, 2 — сам отчёт записать не удалось.
+set -u
+# Длина строк — в буквах, а не байтах (ровная таблица по-русски).
+export LC_ALL=C.UTF-8
+out=/var/lib/devuz/hw-report.json
+bench=1
+speech=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) out=$2; shift 2 ;;
+        --no-bench) bench=0; shift ;;
+        --speech) speech=$2; shift 2 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "devuz-hw-check: неизвестный ключ «$1»" >&2; exit 2 ;;
+    esac
+done
+SYS=${DEVUZ_SYSFS:-/sys}
+LLAMA_IMAGE=ghcr.io/egeg23/devuz-llama:b12030
+
+esc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/[\\"]/\\&/g'; }
+rd() { tr -d '\000' 2>/dev/null <"$1" | head -c 200 | sed 's/[[:space:]]*$//'; }
+rows=(); json=""; nok=0; nwarn=0; nfail=0
+add() { # раздел пункт статус значение
+    rows+=("$1|$2|$3|$4")
+    json="$json${json:+,}{\"section\":\"$(esc "$1")\",\"item\":\"$(esc "$2")\",\"status\":\"$3\",\"value\":\"$(esc "$4")\"}"
+    case "$3" in OK) nok=$((nok + 1)) ;; WARN) nwarn=$((nwarn + 1)) ;; FAIL) nfail=$((nfail + 1)) ;; esac
+}
+
+# --- Коробка: DMI и класс
+dmi=$SYS/class/dmi/id
+vendor=$(rd "$dmi/sys_vendor"); product=$(rd "$dmi/product_name"); serial=$(rd "$dmi/product_serial")
+board=$(rd "$dmi/board_name"); bios=$(rd "$dmi/bios_version"); bios_date=$(rd "$dmi/bios_date")
+case "$(printf '%s' "$serial" | tr 'A-Z' 'a-z')" in
+    ''|*'to be filled'*|*default*|*'system serial'*|none|0|00000000|0123456789|*'not specified'*|*'o.e.m'*)
+        add Коробка "серийный номер (DMI)" WARN "нет в DMI («${serial:-пусто}»): имя коробки возьмётся из заводской записи или machine-id"; serial="" ;;
+    *) add Коробка "серийный номер (DMI)" OK "$serial" ;;
+esac
+add Коробка "производитель и модель" OK "${vendor:-?} ${product:-?} (плата ${board:-?}, BIOS ${bios:-?} ${bios_date:-})"
+class=""; accel=""
+if [ -s /run/devuz/box/box.json ]; then
+    class=$(sed -n 's/.*"class":"\([a-z-]*\)".*/\1/p' /run/devuz/box/box.json)
+    src=$(sed -n 's/.*"source":"\([a-z]*\)".*/\1/p' /run/devuz/box/box.json)
+    accel=$(sed -n 's/.*"accel":"\([a-z]*\)".*/\1/p' /run/devuz/box/box.json)
+    add Коробка класс OK "$class ($([ "$src" = factory ] && echo 'заводская запись' || echo 'по железу')), модель считает: ${accel:-cpu}"
+else
+    add Коробка класс WARN "класс ещё не определён (нет /run/devuz/box/box.json)"
+fi
+name=$(cat /run/devuz/box/name 2>/dev/null || hostname 2>/dev/null)
+[ -n "$name" ] && add Коробка "имя в сети" OK "$name.local"
+
+# --- Процессор
+cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n1)
+threads=$(nproc 2>/dev/null || echo 0)
+if grep -qw avx2 /proc/cpuinfo; then
+    add Процессор модель OK "${cpu:-?}, потоков $threads"
+else
+    add Процессор модель FAIL "${cpu:-?}: нет AVX2 — модель и речь собраны под AVX2"
+fi
+
+# --- Память (у Strix Halo часть может забрать BIOS видеоядру — её прибавляем)
+mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+amd=""; nvidia=0
+for d in "$SYS"/bus/pci/devices/*; do
+    case "$(cat "$d/class" 2>/dev/null)" in 0x0300*|0x0302*|0x0380*) ;; *) continue ;; esac
+    case "$(cat "$d/vendor" 2>/dev/null)" in
+        0x1002) [ -z "$amd" ] && amd=$d ;;
+        0x10de) nvidia=$((nvidia + 1)) ;;
+    esac
+done
+vram_b=0; [ -n "$amd" ] && vram_b=$(cat "$amd/mem_info_vram_total" 2>/dev/null || echo 0)
+mem_gb=$(( (mem_kb + vram_b / 1024 + 524288) / 1048576 ))
+need=0
+case "$class" in pro) need=120 ;; lite) need=60 ;; jarvis|jarvis-max) need=120 ;; esac
+if [ "$need" -gt 0 ] && [ "$mem_gb" -lt "$need" ]; then
+    add Память объём WARN "$mem_gb ГБ, для класса $class ждём ~$need ГБ"
+else
+    add Память объём OK "$mem_gb ГБ (Linux видит $(( mem_kb / 1048576 )) ГБ$([ "$vram_b" -gt 0 ] && echo ", видеоядру из BIOS — $(( vram_b / 1048576 )) МБ"))"
+fi
+
+# --- NVMe
+nv=0
+for c in "$SYS"/class/nvme/nvme*; do
+    [ -e "$c/model" ] || continue
+    nv=$((nv + 1)); n=${c##*/}
+    model=$(rd "$c/model"); fw=$(rd "$c/firmware_rev"); sn=$(rd "$c/serial")
+    size=""; for b in "$c"/nvme*n1 "$SYS/block/${n}n1"; do [ -r "$b/size" ] && { size=$(( $(cat "$b/size") * 512 / 1000000000 )); break; }; done
+    add NVMe "$n" OK "$model, ${size:-?} ГБ, прошивка $fw, № $sn"
+    if command -v smartctl >/dev/null; then
+        sm=$(smartctl -H -A "/dev/$n" 2>&1); rc=$?
+        health=$(printf '%s\n' "$sm" | sed -n 's/.*self-assessment test result: //p' | head -n1)
+        used=$(printf '%s\n' "$sm" | sed -n 's/^Percentage Used:[[:space:]]*//p' | head -n1)
+        warn=$(printf '%s\n' "$sm" | sed -n 's/^Critical Warning:[[:space:]]*//p' | head -n1)
+        t=$(printf '%s\n' "$sm" | sed -n 's/^Temperature:[[:space:]]*//p' | head -n1)
+        v="SMART: ${health:-?}, износ ${used:-?}, температура ${t:-?}, предупреждение ${warn:-?}"
+        if [ "$health" = PASSED ] && [ "${warn:-0x00}" = 0x00 ] && [ $((rc & 8)) = 0 ]; then add NVMe "$n здоровье" OK "$v"
+        else add NVMe "$n здоровье" FAIL "$v (код smartctl $rc)"; fi
+    else
+        add NVMe "$n здоровье" WARN "smartctl нет в системе — SMART не прочитан"
+    fi
+done
+[ "$nv" = 0 ] && add NVMe диск FAIL "NVMe не найден (диски: $(lsblk -dno NAME,SIZE,TRAN 2>/dev/null | tr '\n' ';' | sed 's/;$//'))"
+if mountpoint -q /var 2>/dev/null || [ -d /var/lib/devuz ]; then
+    read -r tot av < <(df -B1G --output=size,avail /var 2>/dev/null | tail -n1)
+    if [ -n "${av:-}" ]; then
+        [ "$av" -ge 50 ] && add NVMe "место (/var)" OK "свободно $av ГБ из $tot ГБ" || add NVMe "место (/var)" WARN "свободно $av ГБ из $tot ГБ: модели не поместятся"
+    fi
+fi
+
+# --- Сеть
+wired=0; wifi=0
+for i in "$SYS"/class/net/*; do
+    n=${i##*/}; [ "$n" = lo ] && continue
+    [ -e "$i/device" ] || continue   # мосты и виртуальные — не железо
+    drv=$(basename "$(readlink -f "$i/device/driver" 2>/dev/null)" 2>/dev/null)
+    if [ -d "$i/wireless" ] || [ -e "$i/phy80211" ]; then
+        wifi=$((wifi + 1)); add Сеть "$n (Wi-Fi)" OK "есть, драйвер ${drv:-?}, состояние $(cat "$i/operstate" 2>/dev/null)"
+        continue
+    fi
+    wired=$((wired + 1))
+    car=$(cat "$i/carrier" 2>/dev/null || echo 0); sp=$(cat "$i/speed" 2>/dev/null || echo "?"); case "$sp" in -*|'') sp="?" ;; esac
+    mac=$(cat "$i/address" 2>/dev/null)
+    if [ "$car" = 1 ]; then add Сеть "$n" OK "линк есть, ${sp} Мбит/с, драйвер ${drv:-?}, MAC $mac"
+    else add Сеть "$n" WARN "линка нет (кабель?), драйвер ${drv:-?}, MAC $mac"; fi
+done
+[ "$wired" = 0 ] && add Сеть проводная FAIL "проводной сетевой карты не видно"
+[ "$wifi" = 0 ] && add Сеть Wi-Fi WARN "Wi-Fi не найден (коробке он не обязателен)"
+
+# --- Видеоядро
+if [ -n "$amd" ]; then
+    dev=$(cat "$amd/device" 2>/dev/null); drv=$(basename "$(readlink -f "$amd/driver" 2>/dev/null)" 2>/dev/null)
+    add Видеоядро AMD OK "${amd##*/}, устройство $dev"
+    if [ "$drv" = amdgpu ]; then
+        gtt=$(( $(cat "$amd/mem_info_gtt_total" 2>/dev/null || echo 0) / 1073741824 ))
+        pl=$(cat "$SYS/module/ttm/parameters/pages_limit" 2>/dev/null || echo 0)
+        add Видеоядро "драйвер" OK "amdgpu загружен"
+        want=$(sed -n 's/.*pages_limit=\([0-9]*\).*/\1/p' /run/modprobe.d/devuz-amd-gtt.conf 2>/dev/null)
+        v="GTT $gtt ГБ, ttm.pages_limit=$pl$( [ -n "$want" ] && echo " (ждём $want)"), из BIOS — $(( vram_b / 1048576 )) МБ"
+        if [ -n "$want" ] && [ "$pl" = "$want" ]; then add Видеоядро память OK "$v"; else add Видеоядро память WARN "$v: модель больше половины памяти на видеоядро не влезет"; fi
+    else
+        add Видеоядро "драйвер" FAIL "amdgpu не загружен (драйвер: ${drv:-нет}; нет прошивки?)"
+    fi
+    if [ ! -e /dev/dri/devuz-amd-render ]; then
+        add Видеоядро Vulkan FAIL "нет узла рендера /dev/dri/devuz-amd-render"
+    elif command -v podman >/dev/null && podman image exists "$LLAMA_IMAGE" 2>/dev/null; then
+        ls_out=$(timeout 60 podman run --rm --network none --cap-drop all --security-opt no-new-privileges \
+            --device /dev/dri/devuz-amd-render:/dev/dri/renderD128:rw "$LLAMA_IMAGE" --list-devices 2>&1)
+        vk=$(printf '%s\n' "$ls_out" | grep -m1 -E '^[[:space:]]*Vulkan[0-9]+:' | sed 's/^[[:space:]]*//')
+        if [ -n "$vk" ]; then add Видеоядро Vulkan OK "$vk"
+        else add Видеоядро Vulkan FAIL "Vulkan видеоядра не видит: $(printf '%s' "$ls_out" | tail -n3 | tr '\n' ' ')"; fi
+    else
+        add Видеоядро Vulkan WARN "образа модели нет — Vulkan не проверен"
+    fi
+elif [ "$nvidia" -gt 0 ]; then
+    add Видеоядро NVIDIA OK "видеокарт: $nvidia (сервер модели на CUDA — следующий шаг; сейчас процессор)"
+else
+    add Видеоядро "AMD / NVIDIA" FAIL "видеоядра не видно: модель будет считать процессор"
+fi
+
+# --- TPM 2.0
+tpm=$SYS/class/tpm/tpm0
+if [ -e "$tpm" ]; then
+    maj=$(cat "$tpm/tpm_version_major" 2>/dev/null)
+    if [ "$maj" = 2 ]; then
+        pcr7=$(cat "$tpm/pcr-sha256/7" 2>/dev/null); pcr0=$(cat "$tpm/pcr-sha256/0" 2>/dev/null)
+        add TPM "TPM 2.0" OK "есть ($(rd "$tpm/device/description" 2>/dev/null || true))"
+        add TPM "PCR" OK "PCR0 ${pcr0:0:16}…, PCR7 ${pcr7:0:16}…"
+    else
+        add TPM "TPM 2.0" FAIL "TPM версии ${maj:-?}: нужен 2.0 (ключ диска)"
+    fi
+else
+    add TPM "TPM 2.0" FAIL "TPM нет: в BIOS включить fTPM (AMD) — без него диск не зашифровать"
+fi
+
+# --- Secure Boot (переменные EFI: пятый байт — значение)
+ev=$SYS/firmware/efi/efivars
+gv=8be4df61-93ca-11d2-aa0d-00e098032b8c
+if [ -d "$SYS/firmware/efi" ]; then
+    sb=$(od -An -t u1 -j4 -N1 "$ev/SecureBoot-$gv" 2>/dev/null | tr -d ' ')
+    sm=$(od -An -t u1 -j4 -N1 "$ev/SetupMode-$gv" 2>/dev/null | tr -d ' ')
+    if [ "$sb" = 1 ]; then add "Secure Boot" состояние OK "включён"
+    elif [ "$sm" = 1 ]; then add "Secure Boot" состояние WARN "режим настройки: ключи DevUz ещё не записаны в прошивку (docs/factory.md)"
+    else add "Secure Boot" состояние WARN "выключен"; fi
+else
+    add "Secure Boot" состояние FAIL "загрузка не через UEFI"
+fi
+
+# --- Температура (hwmon: процессор, видеоядро, NVMe, плата)
+ts=0
+for h in "$SYS"/class/hwmon/hwmon*; do
+    hn=$(cat "$h/name" 2>/dev/null) || continue
+    max=""
+    for t in "$h"/temp*_input; do
+        [ -r "$t" ] || continue
+        v=$(cat "$t" 2>/dev/null) || continue
+        [ -z "$max" ] || [ "$v" -gt "$max" ] && max=$v
+    done
+    [ -n "$max" ] || continue
+    ts=$((ts + 1)); c=$(( max / 1000 ))
+    if [ "$c" -ge 95 ]; then add Температура "$hn" FAIL "$c °C"
+    elif [ "$c" -ge 85 ]; then add Температура "$hn" WARN "$c °C"
+    else add Температура "$hn" OK "$c °C"; fi
+done
+[ "$ts" = 0 ] && add Температура датчики WARN "датчиков не видно"
+
+# --- Скорость модели и речи (только если уже стоят)
+if [ "$bench" = 1 ]; then
+    unit=""
+    for u in devuz-svc-llm-vulkan.service devuz-svc-llm.service; do systemctl is-active --quiet "$u" 2>/dev/null && { unit=$u; break; }; done
+    if [ -n "$unit" ] && [ -r /run/devuz/llm-key/key ]; then
+        r=$(curl -s -m 300 -H "authorization: Bearer $(cat /run/devuz/llm-key/key)" -H 'content-type: application/json' \
+            -d '{"prompt":"Напиши коротко, чем полезен офису местный сервер.","n_predict":128,"cache_prompt":false}' http://127.0.0.1:8081/completion)
+        tps=$(printf '%s' "$r" | sed -n 's/.*"predicted_per_second":\([0-9.]*\).*/\1/p' | cut -c1-6)
+        pps=$(printf '%s' "$r" | sed -n 's/.*"prompt_per_second":\([0-9.]*\).*/\1/p' | cut -c1-6)
+        m=$(cat /etc/devuz/llm-model 2>/dev/null)
+        if [ -n "$tps" ]; then add Модель скорость OK "$m: ${tps} ток/с ответ, ${pps:-?} ток/с чтение ($([ "$unit" = devuz-svc-llm-vulkan.service ] && echo видеоядро || echo процессор))"
+        else add Модель скорость FAIL "$m: ответа нет: $(printf '%s' "$r" | head -c 160)"; fi
+    else
+        add Модель скорость WARN "модель не запущена — скорость не замерена"
+    fi
+    sock=/run/devuz/stt/stt.sock
+    if [ -z "$speech" ]; then
+        for f in /usr/share/devuz/hw-check/speech.wav /usr/share/devuz/test-models/speech/uz.wav; do [ -r "$f" ] && { speech=$f; break; }; done
+    fi
+    if [ -S "$sock" ] && [ -n "$speech" ] && [ -r "$speech" ]; then
+        len=$(( ($(stat -c %s "$speech") - 44) / 32 ))   # WAV 16 кГц, 16 бит, моно: мс
+        t0=$(date +%s%N)
+        r=$(curl -s -m 120 --unix-socket "$sock" -F "file=@$speech" -F response_format=json http://stt/inference)
+        ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+        txt=$(printf '%s' "$r" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p' | head -c 80)
+        if [ -n "$txt" ]; then add Речь скорость OK "${ms} мс на запись ~${len} мс: «$txt»"
+        else add Речь скорость FAIL "нет текста: $(printf '%s' "$r" | head -c 160)"; fi
+    else
+        add Речь скорость WARN "служба речи или запись для замера не найдены — не замерено"
+    fi
+fi
+
+# --- Таблица и отчёт
+pad() { local s=$1; while [ "${#s}" -lt "$2" ]; do s="$s "; done; printf '%s' "$s"; }
+printf '\n%s %s %s %s\n' "$(pad "" 5)" "$(pad Раздел 12)" "$(pad Пункт 26)" Значение
+for r in "${rows[@]}"; do
+    IFS='|' read -r s i st v <<<"$r"
+    printf '%s %s %s %s\n' "$(pad "$st" 5)" "$(pad "$s" 12)" "$(pad "$i" 26)" "$v"
+done
+printf '\nИтог: OK %d, WARN %d, FAIL %d\n' "$nok" "$nwarn" "$nfail"
+. /usr/lib/os-release 2>/dev/null || true
+mkdir -p "$(dirname "$out")" 2>/dev/null
+if printf '{"version":1,"at":"%s","os":"%s","serial":"%s","vendor":"%s","product":"%s","board":"%s","bios":"%s","class":"%s","accel":"%s","summary":{"ok":%d,"warn":%d,"fail":%d},"checks":[%s]}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "${IMAGE_VERSION:-unknown}")" "$(esc "$serial")" "$(esc "$vendor")" "$(esc "$product")" \
+    "$(esc "$board")" "$(esc "$bios")" "$(esc "$class")" "$(esc "$accel")" "$nok" "$nwarn" "$nfail" "$json" >"$out.new" && mv "$out.new" "$out"; then
+    echo "Отчёт: $out"
+else
+    echo "devuz-hw-check: не записать отчёт $out" >&2; exit 2
+fi
+[ "$nfail" = 0 ]
