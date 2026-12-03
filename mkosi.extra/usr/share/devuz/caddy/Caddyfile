@@ -7,7 +7,11 @@
 	admin off
 }
 
-https://devuz.local, https://localhost {
+# Имя коробки — devuz-<серийный>.local (devuz-box-id, переменная DEVUZ_NAME
+# из /run/devuz/box/name.env): сертификат выписывается и на него. Прежнее
+# общее devuz.local тоже принимается — для ПК, которые к нему уже привыкли
+# (объявляет в сети офиса коробка только своё имя).
+https://{$DEVUZ_NAME:devuz-box}.local, https://devuz.local, https://localhost {
 	tls internal
 	# «Офис» (devuz-svc-office, 127.0.0.1:8100). Не установлен или не
 	# отвечает — простая страница коробки.

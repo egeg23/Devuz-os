@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Узел рендера видеоядра AMD — постоянным именем: его (и только его, без
+# card*, через который рисуют экран) получает контейнер модели
+# devuz-svc-llm-vulkan. Номер renderD128/129 зависит от порядка устройств.
+SUBSYSTEM=="drm", KERNEL=="renderD*", ATTRS{vendor}=="0x1002", SYMLINK+="dri/devuz-amd-render"

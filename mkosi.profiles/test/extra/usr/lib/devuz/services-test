@@ -72,7 +72,19 @@ if systemctl is-enabled --quiet devuz-status.timer && [[ "$st" == *"\"version\":
 else
     say "ERROR состояние коробки: «$(head -c 300 /run/devuz/status/box.json 2>&1)»"; fail=1
 fi
-h=$(hostname); [ "$h" = devuz ] && say "HOSTNAME ok: $h" || { say "ERROR имя коробки: $h"; fail=1; }
+# Имя коробки: в ВМ серийного номера в DMI нет — devuz-<machine-id>; оно в
+# /etc/hostname, у службы имён (mDNS) и в сертификате Caddy; старое
+# devuz.local Caddy тоже принимает.
+h=$(hostname); want="devuz-$(head -c 8 /etc/machine-id)"
+ca=/var/lib/devuz/caddy/caddy/pki/authorities/local/root.crt
+c1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' --cacert "$ca" --resolve "$h.local:443:127.0.0.1" "https://$h.local/")
+c2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' --cacert "$ca" --resolve "devuz.local:443:127.0.0.1" https://devuz.local/)
+if [ "$h" = "$want" ] && [ "$(cat /etc/hostname)" = "$h" ] && [ "$(cat /run/devuz/box/name)" = "$h" ] && [ "$c1" = 200 ] && [ "$c2" = 200 ] &&
+   grep -q "\"name\":\"$h\"" /run/devuz/status/box.json; then
+    say "HOSTNAME ok: $h.local (из machine-id: серийного в DMI ВМ нет), сертификат Caddy на него и на devuz.local, имя в состоянии для «Офиса»"
+else
+    say "ERROR имя коробки: «$h», ждали «$want», /etc/hostname «$(cat /etc/hostname)», Caddy $c1/$c2, $(cat /run/devuz/box/id.json 2>&1)"; fail=1
+fi
 # Память под нагрузкой: zram-своп и systemd-oomd следят за ломтём моделей.
 zr=$(swapon --show=NAME,TYPE --noheadings 2>/dev/null | grep -c '/dev/zram' || true)
 oo=$(systemctl show -p ManagedOOMMemoryPressure -p ManagedOOMSwap --value devuz-ai.slice | tr '\n' ' ')

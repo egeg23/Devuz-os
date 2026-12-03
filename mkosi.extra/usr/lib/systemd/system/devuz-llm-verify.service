@@ -10,7 +10,7 @@ After=basic.target
 Conflicts=shutdown.target
 Before=shutdown.target
 ConditionPathExists=/etc/devuz/llm-model
-PartOf=devuz-svc-llm.service
+PartOf=devuz-svc-llm.service devuz-svc-llm-vulkan.service
 OnFailure=devuz-alert@%n.service
 
 [Service]

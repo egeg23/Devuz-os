@@ -119,6 +119,16 @@ jobs:
       - name: Очередь «Ядра» — старение приоритета (секунды)
         run: node --test tests/core-queue.test.js
 
+      - name: Класс коробки, видеоядро AMD и память ему, имя коробки (секунды)
+        run: |
+          tests/box-class.sh
+          tests/box-id.sh
+
+      - name: Установщик — подпись, sha256, диск, запись и сверка, заводская запись (секунды)
+        run: |
+          sudo apt-get install -y -q --no-install-recommends zstd dosfstools fdisk >/dev/null
+          sudo tests/install.sh
+
       - name: Модели — защита от отката и подмена через .new (секунды)
         run: tests/models-safe.sh
 
@@ -248,6 +258,20 @@ jobs:
           # закреплённой основе sid, версии закреплены (tools/images/pbx).
           sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-pbx:22.10.1 tools/images/pbx
           sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-pbx:22.10.1 docker://10.0.2.2:5001/devuz-pbx:22.10.1
+          # Сервер модели — наш образ: llama-server из закреплённого коммита
+          # llama.cpp с двумя путями счёта — видеоядро AMD через Vulkan (Mesa
+          # RADV из снимка Debian 13) и процессор (tools/images/llama). Сменил
+          # готовый образ llama.cpp только для процессора.
+          sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-llama:b12030 tools/images/llama
+          # Проверка образа до подписи: Vulkan в сборке есть, а без видеоядра
+          # (у раннера его нет) сервер честно видит только процессор.
+          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12030 --version 2>&1 | tee "$WORK/llama-version.txt"
+          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12030 --list-devices 2>&1 | tee "$WORK/llama-devices.txt"
+          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint grep localhost/devuz-llama:b12030 -qaF "ggml_vulkan: " /usr/local/bin/llama-server \
+            || { echo "::error::в образе модели нет Vulkan"; exit 1; }
+          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint ls localhost/devuz-llama:b12030 /usr/share/vulkan/icd.d | tee "$WORK/llama-icd.txt"
+          [ "$(cat "$WORK/llama-icd.txt")" = radeon_icd.json ] || { echo "::error::в образе модели лишние драйверы Vulkan: $(cat "$WORK/llama-icd.txt")"; exit 1; }
+          sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-llama:b12030 docker://10.0.2.2:5001/devuz-llama:b12030
           # Слои сборки (компилятор, исходники) на / раннера не нужны: там мало
           # места, а тесты обновления и отката идут позже.
           sudo podman system reset -f >/dev/null 2>&1 || sudo podman rmi -af
@@ -255,14 +279,13 @@ jobs:
           # Источники — по точному отпечатку (digest), а не по тегу: что
           # подписываем своим ключом, видно в diff. Обновить образ — PR с новым
           # отпечатком (теги в именах справа: postgres 17, caddy 2,
-          # tailscale v1.84.3, cloudflared 2026.10.1, node 22-bookworm-slim,
-          # llama.cpp server-b12030 — CPU).
+          # tailscale v1.84.3, cloudflared 2026.10.1, node 22-bookworm-slim).
           for pair in "mirror.gcr.io/library/postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1 devuz-postgres:17" \
                       "mirror.gcr.io/library/caddy@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e devuz-caddy:2" \
                       "ghcr.io/tailscale/tailscale@sha256:f97ea471667bd94023f76e228c5be0b95564cdba2f9501cb084eeef139d8b65e devuz-tailscale:v1.84.3" \
                       "docker.io/cloudflare/cloudflared@sha256:a15a3b50b8dabd57ac2090e9484c0247dba9dfa1f0df4d298d4317f9d69eb2d5 devuz-cloudflared:2026.10.1" \
                       "mirror.gcr.io/library/node@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da devuz-node:22" \
-                      "ghcr.io/ggml-org/llama.cpp@sha256:e67d88af487390098c76d7982b1761484339fa147b7e41d3c64ae1318759f78b devuz-llama:server" \
+                      "built devuz-llama:b12030" \
                       "built devuz-whisper:v1.9.5" \
                       "built devuz-stt-gigaam:v1" \
                       "built devuz-pbx:22.10.1"; do
@@ -884,7 +907,7 @@ jobs:
           export TEST_CRED=models EXPECT_VERSION="$DEVUZ_VERSION" LOG=models.log TEST_TITLE="Тест моделей"
           export TEST_TIMEOUT=900
           rc=0; tests/boot-test.sh || rc=$?
-          for k in MODEL_OK REAL_CHAT WEBUI_OFF NO_BYPASS STAMP_REUSED BAD_SIG_REFUSED BAD_HASH_REFUSED EXTRA_FILE_REFUSED INSTALL_SWAP ROLLBACK_REFUSED; do
+          for k in MODEL_OK ACCEL_CPU REAL_CHAT WEBUI_OFF NO_BYPASS HWCHECK STAMP_REUSED BAD_SIG_REFUSED BAD_HASH_REFUSED EXTRA_FILE_REFUSED INSTALL_SWAP ROLLBACK_REFUSED; do
             line=$(grep -m1 -o "DEVUZ-MODELS-TEST $k .*" models.log || true)
             echo "- ${line:-❌ нет DEVUZ-MODELS-TEST $k}" >>"$GITHUB_STEP_SUMMARY"
             [ -n "$line" ] || rc=1

@@ -2,26 +2,58 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Класс коробки: lite / pro / jarvis (в запасе — premium, jarvis-max).
 # /usr один на все модели, поэтому класс не зашит в образ:
-#   1) /etc/devuz/box-class — заводская фиксация (главнее);
+#   1) заводская запись главнее: /etc/devuz/factory.json (поле class, её
+#      кладёт установщик, см. docs/factory.md), потом старая
+#      /etc/devuz/box-class;
 #   2) иначе — по железу: видеокарты NVIDIA (≥2 — jarvis-max, 1 — jarvis),
-#      общая память ≥ 100 ГБ — pro, иначе lite.
-# Пишет /run/devuz/box/box.json (его читает «Ядро») и ставит потолок памяти
-# моделям (devuz-ai.slice) по классу: интерфейсу и базе всегда остаётся
-# запас. Подробности — docs/plans/boxes.md.
+#      общая память ≥ 100 ГБ — pro, иначе lite. У Strix Halo (видеоядро AMD,
+#      PCI 0x1002) часть памяти BIOS может отдать видеоядру, и Linux её не
+#      видит в MemTotal — её прибавляем (mem_info_vram_total от amdgpu).
+# Путь счёта модели (accel): видеоядро AMD на Лайт и Про — vulkan, иначе cpu
+# (NVIDIA на Джарвисе — пока cpu: образ с CUDA — когда будет железо).
+# Владелец может запретить видеоядро: /etc/devuz/llm-accel = cpu.
+# Пишет /run/devuz/box/box.json (его читают «Ядро», /usr/lib/devuz/llm-accel и
+# проверка железа) и ставит потолок памяти моделям (devuz-ai.slice) по классу:
+# интерфейсу и базе всегда остаётся запас. Подробности — docs/plans/boxes.md.
+# DEVUZ_SYSFS, DEVUZ_PROC, DEVUZ_ETC, DEVUZ_RUN, DEVUZ_BOX_NOSLICE — только для
+# проверки на раннере (tests/box-class.sh).
 set -eu
+SYS=${DEVUZ_SYSFS:-/sys}
+PROC=${DEVUZ_PROC:-/proc}
+ETC=${DEVUZ_ETC:-/etc}
+RUN=${DEVUZ_RUN:-/run}
 classes="lite pro premium jarvis jarvis-max"
-ram_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-ram_gb=$(( (ram_kb + 524288) / 1048576 ))
-gpus=0
-for d in /sys/bus/pci/devices/*; do
-    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] || continue
-    case "$(cat "$d/class" 2>/dev/null)" in 0x0300*|0x0302*) gpus=$((gpus + 1)) ;; esac
+ram_kb=$(awk '/^MemTotal:/ {print $2}' "$PROC/meminfo")
+gpus=0; amd=""; vram_kb=0
+for d in "$SYS"/bus/pci/devices/*; do
+    v=$(cat "$d/vendor" 2>/dev/null || true)
+    case "$(cat "$d/class" 2>/dev/null)" in 0x0300*|0x0302*|0x0380*) ;; *) continue ;; esac
+    case "$v" in
+        0x10de) gpus=$((gpus + 1)) ;;
+        0x1002) if [ -z "$amd" ]; then
+                    amd=${d##*/}
+                    b=$(cat "$d/mem_info_vram_total" 2>/dev/null || echo 0)
+                    case "$b" in ''|*[!0-9]*) b=0 ;; esac
+                    vram_kb=$(( b / 1024 ))
+                fi ;;
+    esac
 done
+ram_gb=$(( (ram_kb + vram_kb + 524288) / 1048576 ))
+
 src=hardware
-fixed=$(tr -d ' \n' </etc/devuz/box-class 2>/dev/null || true)
+fixed=""
+fj=$ETC/devuz/factory.json
+if [ -f "$fj" ]; then
+    fixed=$(sed -n 's/.*"class"[[:space:]]*:[[:space:]]*"\([a-z-]*\)".*/\1/p' "$fj" | head -n1)
+    [ -n "$fixed" ] && src=factory
+fi
+if [ -z "$fixed" ]; then
+    fixed=$(tr -d ' \n' 2>/dev/null <"$ETC/devuz/box-class" || true)
+    [ -n "$fixed" ] && src=factory
+fi
 if [ -n "$fixed" ]; then
-    case " $classes " in *" $fixed "*) class=$fixed; src=factory ;;
-        *) echo "DEVUZ-BOX ERROR /etc/devuz/box-class: неизвестный класс «$fixed», определяю по железу" ;; esac
+    case " $classes " in *" $fixed "*) class=$fixed ;;
+        *) echo "DEVUZ-BOX ERROR заводская запись: неизвестный класс «$fixed», определяю по железу"; src=hardware ;; esac
 fi
 if [ "$src" = hardware ]; then
     if [ "$gpus" -ge 2 ]; then class=jarvis-max
@@ -29,21 +61,34 @@ if [ "$src" = hardware ]; then
     elif [ "$ram_gb" -ge 100 ]; then class=pro
     else class=lite; fi
 fi
-mkdir -p /run/devuz/box
-printf '{"class":"%s","source":"%s","ram_gb":%d,"nvidia_gpus":%d}\n' "$class" "$src" "$ram_gb" "$gpus" >/run/devuz/box/box.json.new
-mv /run/devuz/box/box.json.new /run/devuz/box/box.json
+
+if [ -n "$amd" ]; then gpu=amd; elif [ "$gpus" -ge 1 ]; then gpu=nvidia; else gpu=none; fi
+accel=cpu
+case "$gpu:$class" in amd:lite|amd:pro) accel=vulkan ;; esac
+over=$(tr -d ' \n' 2>/dev/null <"$ETC/devuz/llm-accel" || true)
+[ "$over" = cpu ] && accel=cpu
+
+mkdir -p "$RUN/devuz/box"
+printf '{"class":"%s","source":"%s","ram_gb":%d,"nvidia_gpus":%d,"gpu":"%s","amd_gpu":"%s","accel":"%s"}\n' \
+    "$class" "$src" "$ram_gb" "$gpus" "$gpu" "$amd" "$accel" >"$RUN/devuz/box/box.json.new"
+mv "$RUN/devuz/box/box.json.new" "$RUN/devuz/box/box.json"
 
 # Потолок памяти моделям. На Лайт и Про память общая с интерфейсом: модели
 # всё, кроме запаса. На Джарвисе модели в видеопамяти, ОЗУ — им до 3/4.
+# Видеоядро AMD берёт память через GTT — это память ядра, а не процесса,
+# поэтому потолок ломтя её не держит; её держит ttm.pages_limit
+# (/usr/lib/devuz/gpu-memory).
 case "$class" in
     lite|pro|premium) reserve=6 ;;
     *) reserve=$(( ram_gb / 4 )) ;;
 esac
-if [ "$ram_gb" -gt $(( reserve + 4 )) ]; then
+if [ -n "${DEVUZ_BOX_NOSLICE:-}" ]; then
+    lim="потолок не ставлю (проверка)"
+elif [ "$ram_gb" -gt $(( reserve + 4 )) ]; then
     high=$(( ram_gb - reserve )); max=$(( high + 2 ))
     systemctl set-property --runtime devuz-ai.slice MemoryHigh="${high}G" MemoryMax="${max}G"
     lim="модели — до ${high} ГБ"
 else
     lim="памяти мало (${ram_gb} ГБ) — потолок моделям не ставлю"
 fi
-echo "DEVUZ-BOX класс $class ($src), память ${ram_gb} ГБ, NVIDIA: $gpus; $lim"
+echo "DEVUZ-BOX класс $class ($src), память ${ram_gb} ГБ, NVIDIA: $gpus, AMD: ${amd:-нет}, модель — $accel; $lim"

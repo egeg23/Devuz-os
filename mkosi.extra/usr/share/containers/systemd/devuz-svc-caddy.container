@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-# Caddy — вход в коробку: https://devuz.local в сети офиса, свой сертификат
+# Caddy — вход в коробку: https://devuz-<серийный>.local в сети офиса, свой сертификат
 # коробки (tls internal, корневой — в /var/lib/devuz/caddy, каталог 0700).
 # Контейнер с нашей подписью, под сторожем (имя devuz-svc-*). Единственная
 # служба, которая смотрит в сеть офиса, — поэтому с минимумом прав.
 [Unit]
 Wants=devuz-images.service
-After=devuz-images.service
+After=devuz-images.service devuz-box-id.service
 Description=DevUz: Caddy (вход https)
 
 [Container]
@@ -16,6 +16,8 @@ Pull=never
 Network=host
 Volume=/usr/share/devuz/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
 Volume=/var/lib/devuz/caddy:/data
+# Имя коробки для сертификата (DEVUZ_NAME, пишет devuz-box-id).
+EnvironmentFile=/run/devuz/box/name.env
 DropCapability=all
 AddCapability=NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -32,6 +34,8 @@ PodmanArgs=--oom-score-adj=-900
 [Service]
 ExecStartPre=/usr/bin/mkdir -p /var/lib/devuz/caddy
 ExecStartPre=/usr/bin/chmod 700 /var/lib/devuz/caddy
+# Имя не записано (служба имени не отработала) — запасное, чтобы вход был.
+ExecStartPre=/bin/sh -c 'test -s /run/devuz/box/name.env || { mkdir -p /run/devuz/box && echo DEVUZ_NAME=devuz-box >/run/devuz/box/name.env; }'
 # Интерфейс важнее ИИ: свой ломоть с высоким весом и защищённой памятью.
 Slice=devuz-ui.slice
 TimeoutStartSec=600

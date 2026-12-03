@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Какой сервер модели запускать — ExecCondition= у двух служб модели:
+#   llm-accel cpu    — devuz-svc-llm (процессор);
+#   llm-accel vulkan — devuz-svc-llm-vulkan (видеоядро AMD через Vulkan).
+# Путь решает devuz-box-class (поле accel в /run/devuz/box/box.json: vulkan —
+# видеоядро AMD на Лайт и Про). Для видеоядра нужен его узел рендера:
+# правило udev 70-devuz-gpu.rules даёт ему имя /dev/dri/devuz-amd-render.
+# Узла нет и за 30 с не появился (драйвер amdgpu не загрузился, нет прошивки) —
+# запасной путь: процессор. Совпало — 0; нет — 1: systemd пропускает службу
+# без ошибки. Без аргумента — печатает путь.
+# DEVUZ_RUN, DEVUZ_DEV, DEVUZ_ACCEL_WAIT — только для проверки на раннере.
+RUN=${DEVUZ_RUN:-/run}
+DEV=${DEVUZ_DEV:-/dev}
+wait=${DEVUZ_ACCEL_WAIT:-30}
+node=$DEV/dri/devuz-amd-render
+have=$(sed -n 's/.*"accel":"\([a-z]*\)".*/\1/p' "$RUN/devuz/box/box.json" 2>/dev/null)
+[ -n "$have" ] || have=cpu
+why=""
+if [ "$have" = vulkan ]; then
+    i=0
+    while [ ! -e "$node" ] && [ "$i" -lt "$wait" ]; do sleep 1; i=$((i + 1)); done
+    if [ ! -e "$node" ]; then have=cpu; why=" (видеоядро AMD есть, но узла $node нет — драйвер amdgpu не поднялся)"; fi
+fi
+if [ -z "${1:-}" ]; then echo "$have"; exit 0; fi
+if [ "$have" = "$1" ]; then
+    [ -n "$why" ] && echo "DEVUZ-LLM запасной путь: процессор$why"
+    exit 0
+fi
+echo "DEVUZ-LLM сервер модели — путь «$have»$why, эта служба — «$1»: пропускаю"
+exit 1

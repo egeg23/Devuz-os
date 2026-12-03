@@ -1,0 +1,58 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Память видеоядру AMD (Strix Halo: Про — Ryzen AI Max+ 395, Лайт — Max 385/390).
+#
+# У этих коробок память общая: видеоядро берёт её через GTT (страницы обычной
+# памяти, которые драйвер amdgpu отображает видеоядру). По умолчанию ядро
+# отдаёт GTT только половину памяти — на Про это ~62 ГБ, и gpt-oss-120b
+# (~63 ГБ весов) на видеоядро не влезает. Здесь до загрузки amdgpu пишем
+# параметры модуля ttm: потолок GTT — вся память, кроме запаса системе
+# (RESERVE_GB). На Про (128 ГБ) это ~117–120 ГБ, на Лайт (64 ГБ) — ~56 ГБ
+# (docs/plans/boxes.md).
+#
+# Почему не строкой ядра в UKI: UKI и /usr одни на все модели коробок и
+# подписаны, строку ядра под класс в них не поменять. Параметры модуля в
+# /run/modprobe.d действуют только там, где грузится amdgpu (ttm без него не
+# нужен ни одному драйверу коробки), и считаются от памяти этой коробки.
+# amdgpu в initrd нет (список модулей initrd mkosi), поэтому служба успевает
+# до него: она идёт до systemd-udev-trigger, а модуль грузит udev.
+#
+# Видеоядра AMD нет (ВМ, Джарвис на NVIDIA) — ничего не пишем.
+# Переменные DEVUZ_SYSFS, DEVUZ_PROC, DEVUZ_RUN — только для проверки на
+# раннере (tests/box-class.sh).
+set -eu
+SYS=${DEVUZ_SYSFS:-/sys}
+PROC=${DEVUZ_PROC:-/proc}
+RUN=${DEVUZ_RUN:-/run}
+RESERVE_GB=${DEVUZ_GTT_RESERVE_GB:-8}
+conf=$RUN/modprobe.d/devuz-amd-gtt.conf
+
+amd=""
+for d in "$SYS"/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    case "$(cat "$d/class" 2>/dev/null)" in 0x0300*|0x0380*) amd=${d##*/}; break ;; esac
+done
+if [ -z "$amd" ]; then
+    rm -f "$conf"
+    echo "DEVUZ-GPU видеоядра AMD нет — память видеоядру не настраиваю"
+    exit 0
+fi
+ram_kb=$(awk '/^MemTotal:/ {print $2}' "$PROC/meminfo")
+gtt_kb=$(( ram_kb - RESERVE_GB * 1048576 ))
+if [ "$gtt_kb" -lt 4194304 ]; then
+    rm -f "$conf"
+    echo "DEVUZ-GPU видеоядро AMD $amd, но памяти мало ($(( ram_kb / 1048576 )) ГБ) — GTT по умолчанию"
+    exit 0
+fi
+pages=$(( gtt_kb / 4 ))
+mkdir -p "$RUN/modprobe.d"
+printf '%s\n' "# DevUz: GTT видеоядру AMD — вся память, кроме ${RESERVE_GB} ГБ (/usr/lib/devuz/gpu-memory)" \
+    "options ttm pages_limit=$pages page_pool_size=$pages" >"$conf.new"
+mv "$conf.new" "$conf"
+msg="DEVUZ-GPU видеоядро AMD $amd: GTT до $(( gtt_kb / 1048576 )) ГБ (ttm.pages_limit=$pages)"
+# Модуль уже загружен (служба перезапущена руками) — параметр применится
+# только со следующей загрузки.
+if [ -d "$SYS/module/ttm" ] && [ "$(cat "$SYS/module/ttm/parameters/pages_limit" 2>/dev/null)" != "$pages" ]; then
+    msg="$msg; ttm уже загружен — применится после перезагрузки"
+fi
+echo "$msg"
