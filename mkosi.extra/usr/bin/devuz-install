@@ -1,0 +1,155 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Запись боевого образа DevUz OS на диск коробки — для завода (docs/factory.md).
+#
+#   devuz-install --image КАТАЛОГ [--disk /dev/nvme0n1] [--confirm nvme0n1]
+#                 [--class pro --serial DX0042 --model "DevUz Box Pro"]
+#                 [--report-dir КАТАЛОГ] [--skip-hw-check] [--force-hw]
+#
+# КАТАЛОГ — то, что отправляем на завод: devuz_<версия>.raw.zst (или .raw),
+# SHA256SUMS и его подпись SHA256SUMS.gpg (ключ обновлений DevUz: тот же
+# открытый ключ, которым коробка проверяет обновления, —
+# /usr/lib/systemd/import-pubring.gpg). Сеть не нужна.
+#
+# По порядку:
+#  1. проверка железа (devuz-hw-check), отчёт — в --report-dir (на флешку);
+#     есть FAIL — стоп (--force-hw — записать всё равно, это видно в отчёте);
+#  2. подпись SHA256SUMS и sha256 образа — не сошлось, не пишем;
+#  3. диск: только NVMe этой коробки, не тот, с которого загрузились;
+#     подтверждение — имя диска словом (вопрос или --confirm);
+#  4. запись, сброс на диск, чтение назад и сверка sha256 записанного;
+#  5. заводская запись devuz/factory.json (класс, серийный, модель) на раздел
+#     EFI записанного диска: root появится только при первой загрузке, оттуда
+#     её перенесёт devuz-box-id.
+# Боевой образ на заводе не загружаем: первая загрузка создаёт ключ диска в
+# TPM этой коробки — это делает уже клиент (docs/factory.md).
+# DEVUZ_INSTALL_DISKS, DEVUZ_INSTALL_KEYRING, DEVUZ_HW_CHECK — только для
+# проверки на раннере (tests/install.sh).
+set -euo pipefail
+export LC_ALL=C.UTF-8
+say() { echo "DEVUZ-INSTALL $*"; }
+die() { echo "DEVUZ-INSTALL ERROR $*" >&2; exit 1; }
+
+img_dir=""; disk=""; confirm=""; class=""; serial=""; model=""; report_dir=""; hw=1; force_hw=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --image) img_dir=$2; shift 2 ;;
+        --disk) disk=$2; shift 2 ;;
+        --confirm) confirm=$2; shift 2 ;;
+        --class) class=$2; shift 2 ;;
+        --serial) serial=$2; shift 2 ;;
+        --model) model=$2; shift 2 ;;
+        --report-dir) report_dir=$2; shift 2 ;;
+        --skip-hw-check) hw=0; shift ;;
+        --force-hw) force_hw=1; shift ;;
+        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) die "неизвестный ключ «$1»" ;;
+    esac
+done
+[ -n "$img_dir" ] && [ -d "$img_dir" ] || die "нет каталога образа (--image)"
+case "$class" in ''|lite|pro|premium|jarvis|jarvis-max) ;; *) die "неизвестный класс «$class»" ;; esac
+[[ "$serial" =~ ^[A-Za-z0-9._-]{0,64}$ ]] || die "серийный номер — только латиница, цифры, . _ - (до 64)"
+[[ "$model" =~ ^[A-Za-z0-9\ ._+()-]{0,64}$ ]] || die "модель — только латиница, цифры, пробел и . _ + ( ) - (до 64)"
+keyring=${DEVUZ_INSTALL_KEYRING:-/usr/lib/systemd/import-pubring.gpg}
+allowed=${DEVUZ_INSTALL_DISKS:-nvme*n1}
+
+# 1. Проверка железа.
+if [ "$hw" = 1 ]; then
+    sn=$serial
+    [ -n "$sn" ] || sn=$(tr -cd 'A-Za-z0-9._-' 2>/dev/null </sys/class/dmi/id/product_serial | head -c 64)
+    rep=${report_dir:-/var/lib/devuz}/hw-report-${sn:-no-serial}-$(date -u +%Y%m%dT%H%M%SZ).json
+    mkdir -p "$(dirname "$rep")"
+    say "1/5 проверка железа → $rep"
+    if ! ${DEVUZ_HW_CHECK:-/usr/bin/devuz-hw-check} --out "$rep"; then
+        [ "$force_hw" = 1 ] || die "проверка железа нашла FAIL (отчёт $rep) — коробку не пишем; --force-hw — записать всё равно"
+        say "проверка железа нашла FAIL, пишу по --force-hw"
+    fi
+else
+    say "1/5 проверка железа пропущена (--skip-hw-check)"
+fi
+
+# 2. Подпись и sha256.
+say "2/5 подпись и sha256 образа"
+[ -f "$img_dir/SHA256SUMS" ] && [ -f "$img_dir/SHA256SUMS.gpg" ] || die "нет SHA256SUMS или SHA256SUMS.gpg"
+[ -s "$keyring" ] || die "нет открытого ключа $keyring"
+gpgv --keyring "$keyring" "$img_dir/SHA256SUMS.gpg" "$img_dir/SHA256SUMS" >/dev/null 2>&1 \
+    || die "подпись SHA256SUMS не сошлась: это не наш образ"
+img=""
+for f in "$img_dir"/devuz_*.raw.zst "$img_dir"/devuz_*.raw; do [ -f "$f" ] && { img=$f; break; }; done
+[ -n "$img" ] || die "в $img_dir нет devuz_<версия>.raw(.zst)"
+base=${img##*/}
+want=$(awk -v f="$base" '$2 == f || $2 == "*"f {print $1}' "$img_dir/SHA256SUMS" | head -n1)
+[[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "$base нет в подписанном SHA256SUMS"
+have=$(sha256sum <"$img" | cut -d' ' -f1)
+[ "$have" = "$want" ] || die "sha256 $base не сошёлся (файл испорчен или подменён)"
+say "образ $base: подпись и sha256 верны"
+
+# 3. Диск.
+boot_disk=""
+src=$(findmnt -no SOURCE / 2>/dev/null || true)
+[ -n "$src" ] && boot_disk=$(lsblk -no PKNAME "$src" 2>/dev/null | tail -n1 || true)
+cands=()
+for b in /sys/block/*; do
+    n=${b##*/}
+    # shellcheck disable=SC2254
+    case "$n" in $allowed) ;; *) continue ;; esac
+    [ "$n" = "$boot_disk" ] && continue
+    [ "$(cat "$b/ro" 2>/dev/null)" = 0 ] || continue
+    cands+=("$n")
+done
+say "3/5 диски, на которые можно писать:"
+for n in "${cands[@]}"; do
+    printf '    %-10s %6s ГБ  %s\n' "$n" $(( $(cat "/sys/block/$n/size") * 512 / 1000000000 )) "$(cat "/sys/block/$n/device/model" 2>/dev/null | sed 's/ *$//')"
+done
+[ "${#cands[@]}" -gt 0 ] || die "нет ни одного NVMe для записи"
+if [ -z "$disk" ]; then
+    [ "${#cands[@]}" = 1 ] || die "дисков несколько — укажите --disk"
+    disk=/dev/${cands[0]}
+fi
+dn=${disk#/dev/}
+printf '%s\n' "${cands[@]}" | grep -qxF "$dn" || die "$disk не из списка выше"
+if [ -z "$confirm" ]; then
+    [ -t 0 ] || die "подтверждение: --confirm $dn"
+    printf 'Всё на %s будет стёрто. Наберите имя диска (%s) для записи: ' "$disk" "$dn"
+    read -r confirm
+fi
+[ "$confirm" = "$dn" ] || die "подтверждение «$confirm» не совпало с «$dn» — ничего не пишу"
+
+# 4. Запись и сверка.
+say "4/5 пишу $base на $disk"
+tmp=$(mktemp -d); trap 'umount "$tmp/esp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+if [[ "$img" == *.zst ]]; then
+    zstd -dcq "$img" | tee >(sha256sum | cut -d' ' -f1 >"$tmp/raw.sha") >(wc -c >"$tmp/raw.size") \
+        | dd of="$disk" bs=4M oflag=direct conv=fsync status=none
+else
+    sha256sum <"$img" | cut -d' ' -f1 >"$tmp/raw.sha"; stat -c %s "$img" >"$tmp/raw.size"
+    dd if="$img" of="$disk" bs=4M oflag=direct conv=fsync status=none
+fi
+sync
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/raw.sha" ] && [ -s "$tmp/raw.size" ] && break; sleep 1; done
+size=$(tr -d ' ' <"$tmp/raw.size")
+echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+back=$(head -c "$size" "$disk" | sha256sum | cut -d' ' -f1)
+[ "$back" = "$(cat "$tmp/raw.sha")" ] || die "записанное на $disk не совпало с образом (sha256) — диск или кабель неисправен"
+say "записано и сверено: $size байт, sha256 $back"
+
+# 5. Заводская запись на раздел EFI.
+say "5/5 заводская запись"
+blockdev --rereadpt "$disk" 2>/dev/null || partx -u "$disk" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+esp_guid=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+esp=$(lsblk -nro PATH,PARTTYPE "$disk" | awk -v g="$esp_guid" 'tolower($2) == g {print $1; exit}')
+mkdir -p "$tmp/esp"
+if [ -n "$esp" ] && [ -b "$esp" ]; then
+    mount -t vfat -o nodev,nosuid,noexec "$esp" "$tmp/esp"
+else
+    # Узлов разделов нет (ядро ещё не перечитало таблицу) — раздел EFI по
+    # таблице GPT на самом диске, через loop со сдвигом.
+    read -r st ns < <(partx -g -o START,SECTORS,TYPE "$disk" 2>/dev/null | awk -v g="$esp_guid" 'tolower($3) == g {print $1, $2; exit}')
+    [ -n "${st:-}" ] || die "на $disk не найден раздел EFI"
+    mount -t vfat -o "loop,offset=$(( st * 512 )),sizelimit=$(( ns * 512 )),nodev,nosuid,noexec" "$disk" "$tmp/esp"
+fi
+mkdir -p "$tmp/esp/devuz"
+printf '{"class":"%s","serial":"%s","model":"%s"}\n' "$class" "$serial" "$model" >"$tmp/esp/devuz/factory.json"
+sync; umount "$tmp/esp"
+say "OK: $disk готов (класс ${class:-по железу}, серийный ${serial:-из DMI}); боевой образ на заводе не загружать"

@@ -124,6 +124,11 @@ jobs:
           tests/box-class.sh
           tests/box-id.sh
 
+      - name: Установщик — подпись, sha256, диск, запись и сверка, заводская запись (секунды)
+        run: |
+          sudo apt-get install -y -q --no-install-recommends zstd dosfstools fdisk >/dev/null
+          sudo tests/install.sh
+
       - name: Модели — защита от отката и подмена через .new (секунды)
         run: tests/models-safe.sh
 
