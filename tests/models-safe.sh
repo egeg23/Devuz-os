@@ -149,4 +149,27 @@ done
 DEVUZ_BOX_JSON="$t/nope.json" "$A" >/dev/null && bad "класс не определён — вторая модель запущена" || ok "класс не определён — вторая модель не запускается"
 out=$("$V" --stt-uz 2>&1) && bad "узбекская модель без настройки принята" || ok "нет /etc/devuz/stt-model-uz — отказ"
 
+# 6. Совместимость: engine: (сборка llama.cpp) и classes: (классы коробки).
+export DEVUZ_MODELS_ENGINE_FILE="$t/llm-engine" DEVUZ_MODELS_BOX_JSON="$t/box6.json" DEVUZ_MODELS_RELEASES="$t/release6"
+echo b12995 >"$t/llm-engine"; printf '{"class":"pro","source":"hardware"}\n' >"$t/box6.json"
+pack "$t/e-ok" 1 $'release: 1\nengine: b12995\nclasses: lite pro'
+pack "$t/e-new" 1 $'release: 1\nengine: b13100'
+pack "$t/e-bad" 1 $'release: 1\nengine: latest'
+pack "$t/c-lite" 1 $'release: 1\nclasses: lite'
+pack "$t/c-bad" 1 $'release: 1\nclasses: pro gaming'
+out=$("$V" --dir "$t/e-ok" tiny 2>&1) && ok "engine b12995 и класс pro в списке — принята" || bad "совместимая модель: $out"
+out=$("$V" --dir "$t/e-new" tiny 2>&1) && bad "модель для движка новее принята" ||
+    { case "$out" in *"обновите систему"*) ok "движок на коробке старее — отказ «обновите систему»" ;; *) bad "движок старее: $out" ;; esac; }
+out=$("$V" --dir "$t/e-bad" tiny 2>&1) && bad "плохая строка engine: принята" || ok "engine: не bNNNN — отказ"
+out=$("$V" --dir "$t/c-lite" tiny 2>&1) && bad "модель только для lite принята на pro" ||
+    { case "$out" in *"эта коробка — pro"*) ok "модель не для этого класса — отказ" ;; *) bad "класс: $out" ;; esac; }
+out=$("$V" --dir "$t/c-bad" tiny 2>&1) && bad "неизвестный класс принят" || ok "неизвестный класс в classes: — отказ"
+rm -f "$t/box6.json"
+out=$("$V" --dir "$t/e-ok" tiny 2>&1) && bad "класс не определён, а модель с classes: принята" || ok "класс коробки не определён — модель с classes: не ставим"
+rm -f "$t/llm-engine"; printf '{"class":"pro"}\n' >"$t/box6.json"
+out=$("$V" --dir "$t/e-ok" tiny 2>&1) && bad "нет файла движка, а engine: принят" || ok "сборка движка не записана — отказ"
+out=$("$V" --dir "$t/r7" tiny 2>&1) && ok "модель без engine:/classes: — как раньше" || bad "старый манифест: $out"
+[ "$(cat "$PWD/mkosi.extra/usr/share/devuz/llm-engine")" = "$(sed -n 's/^ARG LLAMA_TAG=//p' tools/images/llama/Dockerfile)" ] &&
+    ok "llm-engine совпадает со сборкой образа llama" || bad "llm-engine и LLAMA_TAG разошлись"
+
 [ "$fail" = 0 ] && echo "models-safe: OK" || { echo "models-safe: FAIL"; exit 1; }

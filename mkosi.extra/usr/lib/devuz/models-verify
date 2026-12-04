@@ -40,6 +40,18 @@
 #                  whisper.cpp (format: ggml или нет строки) — другой формат
 #                  ошибка; настройки — в /run/devuz/stt-uz-env/stt.env
 #                  (служба devuz-svc-stt-uz, проверка devuz-stt-uz-verify);
+# Совместимость — необязательные строки манифеста, проверяются сразу после
+# подписи и номера выпуска (до хешей):
+#   engine: bNNNN        — модели чата нужен llama.cpp не старее этой сборки
+#                          (новое устройство модели, например Qwen4 — с b12995);
+#                          сборка на коробке — /usr/share/devuz/llm-engine (под
+#                          verity, меняется только обновлением системы). Старый
+#                          движок — отказ «сначала обновите систему», рабочая
+#                          модель не тронута;
+#   classes: lite pro …  — для каких классов коробки модель одобрена (влезает
+#                          в память и прошла наши проверки). Класс — из
+#                          /run/devuz/box/box.json (devuz-box-class); класса нет
+#                          в списке или он не определён — отказ.
 #   models-verify --dir <каталог> <имя> — проверить другой каталог как модель
 #                  <имя> (так models-install проверяет <имя>.new до подмены):
 #                  пишет только штамп, номер выпуска и настройки сервера — нет.
@@ -52,6 +64,8 @@ stamps=${DEVUZ_MODELS_STAMPS:-/var/lib/devuz/models-verified}
 releases=${DEVUZ_MODELS_RELEASES:-/var/lib/devuz/models-release}
 keyring=${DEVUZ_MODELS_KEYRING:-/usr/lib/devuz/keys/models.gpg}
 run=${DEVUZ_MODELS_RUN:-/run/devuz}
+engine_file=${DEVUZ_MODELS_ENGINE_FILE:-/usr/share/devuz/llm-engine}
+box_json=${DEVUZ_MODELS_BOX_JSON:-/run/devuz/box/box.json}
 want_engine=""
 uz=0
 fail() { echo "DEVUZ-MODELS ERROR ${name:-?}: $*"; exit 78; }
@@ -92,6 +106,29 @@ if [ -f "$releases/$name" ]; then
     [[ "$have" =~ ^[0-9]{1,18}$ ]] || fail "запись выпуска $releases/$name испорчена («$have») — проверить руками"
 fi
 (( 10#$rel >= 10#$have )) || fail "откат: выпуск манифеста $rel меньше уже принятого $have"
+
+# Совместимость с движком и классом коробки — тоже до хешей.
+eng=$(sed -n 's/^engine:[[:space:]]*//p' "$dir/MANIFEST")
+[ "$(grep -c '^engine:' "$dir/MANIFEST")" -le 1 ] || fail "в манифесте больше одной строки engine:"
+if [ -n "$eng" ]; then
+    [ "$kind" = llm ] || fail "engine: — только у модели чата (движок речи выбирает format:)"
+    [[ "$eng" =~ ^b([0-9]{1,7})$ ]] || fail "плохая строка engine: «$eng» (нужно bNNNN — сборка llama.cpp)"
+    need=${BASH_REMATCH[1]}
+    box_eng=$(tr -d ' \n' <"$engine_file" 2>/dev/null)
+    [[ "$box_eng" =~ ^b([0-9]{1,7})$ ]] || fail "на коробке не записана сборка движка ($engine_file)"
+    (( 10#$need <= 10#${BASH_REMATCH[1]} )) ||
+        fail "модели нужен движок $eng, на коробке $box_eng — сначала обновите систему"
+fi
+cls=$(sed -n 's/^classes:[[:space:]]*//p' "$dir/MANIFEST")
+[ "$(grep -c '^classes:' "$dir/MANIFEST")" -le 1 ] || fail "в манифесте больше одной строки classes:"
+if [ -n "$cls" ]; then
+    for c in $cls; do
+        case "$c" in lite|pro|premium|jarvis|jarvis-max) ;; *) fail "неизвестный класс «$c» в classes:" ;; esac
+    done
+    box_cls=$(sed -n 's/.*"class"[[:space:]]*:[[:space:]]*"\([a-z-]*\)".*/\1/p' "$box_json" 2>/dev/null | head -n1)
+    [ -n "$box_cls" ] || fail "класс коробки не определён ($box_json) — модель с classes: не ставим"
+    [[ " $cls " == *" $box_cls "* ]] || fail "модель одобрена для классов «$cls», а эта коробка — $box_cls"
+fi
 
 # Формат — после подписи: по нему выбирается движок речи.
 fmt=$(sed -n 's/^format:[[:space:]]*//p' "$dir/MANIFEST")
@@ -137,7 +174,7 @@ while read -r k a b c rest || [ -n "${k:-}" ]; do
     case "$k" in
         ''|'#'*) ;;
         name:) mname=$a ;;
-        release:|version:|license:|format:) ;;
+        release:|version:|license:|format:|engine:|classes:) ;;
         sha256)
             [[ "$a" =~ ^[0-9a-f]{64}$ && "$b" =~ ^[0-9]+$ && "$c" =~ ^[A-Za-z0-9._-]+$ && -z "$rest" ]] ||
                 fail "плохая строка файла в манифесте: $k $a $b $c $rest"

@@ -24,7 +24,7 @@ ConditionPathExists=/etc/devuz/llm-model
 
 [Container]
 ContainerName=devuz-llm
-Image=ghcr.io/egeg23/devuz-llama:b12030
+Image=ghcr.io/egeg23/devuz-llama:b12995
 Pull=never
 Network=host
 Volume=/var/lib/devuz/models:/models:ro

@@ -262,16 +262,16 @@ jobs:
           # llama.cpp с двумя путями счёта — видеоядро AMD через Vulkan (Mesa
           # RADV из снимка Debian 13) и процессор (tools/images/llama). Сменил
           # готовый образ llama.cpp только для процессора.
-          sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-llama:b12030 tools/images/llama
+          sudo podman build --security-opt apparmor=unconfined -t localhost/devuz-llama:b12995 tools/images/llama
           # Проверка образа до подписи: Vulkan в сборке есть, а без видеоядра
           # (у раннера его нет) сервер честно видит только процессор.
-          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12030 --version 2>&1 | tee "$WORK/llama-version.txt"
-          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12030 --list-devices 2>&1 | tee "$WORK/llama-devices.txt"
-          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint grep localhost/devuz-llama:b12030 -qaF "ggml_vulkan: " /usr/local/bin/llama-server \
+          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12995 --version 2>&1 | tee "$WORK/llama-version.txt"
+          sudo podman run --rm --security-opt apparmor=unconfined localhost/devuz-llama:b12995 --list-devices 2>&1 | tee "$WORK/llama-devices.txt"
+          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint grep localhost/devuz-llama:b12995 -qaF "ggml_vulkan: " /usr/local/bin/llama-server \
             || { echo "::error::в образе модели нет Vulkan"; exit 1; }
-          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint ls localhost/devuz-llama:b12030 /usr/share/vulkan/icd.d | tee "$WORK/llama-icd.txt"
+          sudo podman run --rm --security-opt apparmor=unconfined --entrypoint ls localhost/devuz-llama:b12995 /usr/share/vulkan/icd.d | tee "$WORK/llama-icd.txt"
           [ "$(cat "$WORK/llama-icd.txt")" = radeon_icd.json ] || { echo "::error::в образе модели лишние драйверы Vulkan: $(cat "$WORK/llama-icd.txt")"; exit 1; }
-          sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-llama:b12030 docker://10.0.2.2:5001/devuz-llama:b12030
+          sudo skopeo copy --dest-tls-verify=false containers-storage:localhost/devuz-llama:b12995 docker://10.0.2.2:5001/devuz-llama:b12995
           # Слои сборки (компилятор, исходники) на / раннера не нужны: там мало
           # места, а тесты обновления и отката идут позже.
           sudo podman system reset -f >/dev/null 2>&1 || sudo podman rmi -af
@@ -285,7 +285,7 @@ jobs:
                       "ghcr.io/tailscale/tailscale@sha256:f97ea471667bd94023f76e228c5be0b95564cdba2f9501cb084eeef139d8b65e devuz-tailscale:v1.84.3" \
                       "docker.io/cloudflare/cloudflared@sha256:a15a3b50b8dabd57ac2090e9484c0247dba9dfa1f0df4d298d4317f9d69eb2d5 devuz-cloudflared:2026.10.1" \
                       "mirror.gcr.io/library/node@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da devuz-node:22" \
-                      "built devuz-llama:b12030" \
+                      "built devuz-llama:b12995" \
                       "built devuz-whisper:v1.9.5" \
                       "built devuz-stt-gigaam:v1" \
                       "built devuz-pbx:22.10.1"; do
