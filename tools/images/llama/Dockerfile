@@ -24,8 +24,8 @@ RUN rm -f /etc/apt/sources.list.d/* \
  && apt-get -o Acquire::Retries=5 update
 
 FROM snap AS build
-ARG LLAMA_TAG=b12030
-ARG LLAMA_COMMIT=a91eab67d8389d979d29fdf6633b2edd0718eb4b
+ARG LLAMA_TAG=b12995
+ARG LLAMA_COMMIT=e86f02bcd58974baba75cc1f404486c0c7c7a111
 # glslc и заголовки Vulkan/SPIR-V — только для сборки шейдеров.
 RUN apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
       libvulkan-dev glslc spirv-headers

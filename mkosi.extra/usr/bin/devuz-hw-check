@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 SYS=${DEVUZ_SYSFS:-/sys}
-LLAMA_IMAGE=ghcr.io/egeg23/devuz-llama:b12030
+LLAMA_IMAGE=ghcr.io/egeg23/devuz-llama:b12995
 
 esc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/[\\"]/\\&/g'; }
 rd() { tr -d '\000' 2>/dev/null <"$1" | head -c 200 | sed 's/[[:space:]]*$//'; }
